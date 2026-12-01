@@ -1602,6 +1602,27 @@ async def get_defects_with_filters(
     else:
         raise Exception(f"Failed to retrieve defects: {resp['data']}")
 
+@mcp.tool("get_defect_description_or_steps")
+async def get_defect_description_or_steps(input: GetDefectDescInput)-> GetDefectDescOutput:
+    """
+    Retrieves the description or reproducible steps for a given defect or issue.
+    Args:
+        input (GetDefectDescInput): Input containing details for getting a defect.
+    Returns:
+        GetDefectDescOutput: Output containing detals of the defect fetched.
+    """
+    resp = await client.get_backend(f"/api/issues/{input.id}")
+    if resp['status_code'] != 200:
+        raise Exception(f"Failed to retrieve defect description : {resp['data']}")
+
+    data = resp["data"]
+    return GetDefectDescOutput(
+        id=str(data.get("id", "")),
+        title=str(data.get("title", "")),
+        uniqueKey=str(data.get("uniqueKey", "")),
+        description=str(data.get('description', ""))
+    )
+
 
 @mcp.tool("create_defect")
 async def create_defect(input: CreateDefectInput) -> CreateDefectOutput:
@@ -1642,3 +1663,61 @@ async def create_defect(input: CreateDefectInput) -> CreateDefectOutput:
         )
     else:
         raise Exception(f"Failed to create defect: {resp['data']}")
+
+
+@mcp.tool("update_defect")
+async def update_defect(input: UpdateDefectInput) -> str:
+    """
+    Update an existing defect with the provided details in the input.
+    Only the status, state, priority, assignedTo(user name) and other fields provided in the input will be updated for the defect.
+    The id field in the input is used to identify the defect to be updated.
+
+    Args:
+        input (UpdateDefectInput): Input containing details for updating a defect.
+        The id field in the input is used to identify the defect to be updated. Only the fields provided in the input will be updated for the defect.
+        updatedBy (user name) field in the input will be used to set the user who updated the defect.
+    Returns:
+        str: A message indicating the successful update of the defect.
+    """
+    # first get the issue details using the id
+    resp = await client.get_backend(
+        f"api/issues/{input.id}",
+    )
+    if resp['status_code'] != 200:
+        raise Exception(f"Failed to retrieve defect details for update: {resp['data']}")
+
+    existing_issue = resp['data']
+    if not isinstance(existing_issue, dict):
+        raise Exception(
+            "Unexpected defect response format while preparing update payload"
+        )
+
+    # Some endpoints wrap the entity under a known envelope key.
+    for envelope_key in ("issue", "data", "content", "result"):
+        wrapped_issue = existing_issue.get(envelope_key)
+        if isinstance(wrapped_issue, dict):
+            existing_issue = wrapped_issue
+            break
+
+    incoming_updates = input.model_dump(
+        exclude={"token", "id"}, mode="json", exclude_none=True
+    )
+
+    payload = {
+        key: value
+        for key, value in existing_issue.items()
+        if value is not None
+        and key != "token"
+        and not isinstance(value, (dict, list, tuple, set))
+    }
+    payload.update(incoming_updates)
+
+    resp = await client.put_backend(
+        f"api/issues/update/{input.id}",
+        payload=payload,
+    )
+    if resp['status_code'] == 200:
+        return f"Defect with ID {input.id} updated successfully"
+    else:
+        raise Exception(f"Failed to update defect: {resp['data']}")
+

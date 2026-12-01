@@ -1726,6 +1726,65 @@ class CreateDefectInput(BaseModel):
             self.assignedBy = self.createdBy
         return self
 
+class UpdateDefectInput(BaseModel):
+    """Model representing the input for updating a defect"""
+
+    id: uuid.UUID = Field(..., description="ID of the defect to be updated")
+    state: Literal["Open", "Inprogress", "Reopened", "Closed", "Rejected"] | None = (
+        Field(
+            None,
+            description="State of the defect to filter by when retrieving details",
+        )
+    )
+    status: (
+        Literal[
+            "Assigned",
+            "Planned",
+            "Fix Inprogress",
+            "In Review",
+            "In Test",
+            "Bug Reproduced",
+            "Fix Failed",
+            "Fixed",
+            "Verified",
+            "Automated",
+            "Done",
+            "Duplicate",
+            "Not a Bug",
+            "Won't Fix",
+        ]
+     | None) = Field(
+        None,
+        description="Status of the defect to filter by when retrieving details",
+    )
+    priority: Literal["Minor", "Major", "Blocker", "Critical"] | None = Field(
+        None, description="Priority of the defect"
+    )
+    assignedTo: str | None = Field(
+        None, description="Name of the user to whom the defect is assigned"
+    )
+    updatedBy: str | None = Field(
+        ..., description="Name of the user updating the defect"
+    )
+    developedBy: str | None = Field(
+        ..., description="Name of the user developing the defect"
+    )
+    verifiedBy: str | None = Field(
+        ..., description="Name of the user verifying the defect"
+    )
+    automatedBy: str | None = Field(
+        ..., description="Name of the user automating the defect"
+    )
+    reviewedBy: str | None = Field(
+        ..., description="Name of the user reviewing the defect"
+    )
+    targetDate: str | None = Field(None, description="Target date of the defect")
+    companyId: uuid.UUID = Field(
+        ..., description="ID of the company for which the defect is being created"
+    )
+    userId: uuid.UUID = Field(..., description="ID of the user updating the defect")
+    token: str = Field(..., description="Authentication token for updating a defect")
+    assignedToUUID: uuid.UUID = Field(..., description="UUID of the user to whom the defect is assigned")
 
 class CreateDefectOutput(BaseModel):
     id: str = Field(..., description="ID of the created defect")
@@ -1733,3 +1792,16 @@ class CreateDefectOutput(BaseModel):
     uniqueKey: str | None = Field(
         None, description="Unique key generated for the created defect"
     )
+
+class GetDefectDescInput(BaseModel):
+    id: str = Field(..., description="ID of the defect to fetch")
+    title: str | None = Field(None, description="Title of the defect")
+    uniqueKey: str | None  = Field(None, description="Unique key of the defect ex: DF-09876")
+
+
+class GetDefectDescOutput(BaseModel):
+    id: str = Field(..., description="ID of the defect to fetch")
+    title: str = Field(..., description="Title of the defect")
+    uniqueKey: str  = Field(..., description="Unique key of the defect ex: DF-09876")
+    description: str = Field(..., description="Description or Reproducible steps of the defect")
+    
