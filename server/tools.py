@@ -11,14 +11,14 @@ import asyncio
 from enum import unique
 import json
 import os
-from typing import Any, List, Optional, Union
+from typing import Any, List, Literal, Optional, Union
 import uuid
 
 from mcp.server.fastmcp import FastMCP
 
 from server.request_response_model import *
 
-from . import client
+from . import client, step_diff
 
 mcp = FastMCP("auto-pilot plugin")
 
@@ -48,6 +48,23 @@ def _user(user_id: uuid.UUID | None) -> str | None:
     if uid:
         return str(uuid.UUID(str(uid)))
     return None
+
+
+# Cap on concurrent write requests (test case / util updates, element creation)
+# so a large batch doesn't hammer the backend.
+MAX_PARALLEL_WRITES = 5
+
+
+async def _gather_limited(items, worker) -> list[Any]:
+    """Run ``worker`` over ``items`` with at most MAX_PARALLEL_WRITES in flight.
+    Results keep input order. Workers are expected to report failures inline."""
+    sem = asyncio.Semaphore(MAX_PARALLEL_WRITES)
+
+    async def _run(item):
+        async with sem:
+            return await worker(item)
+
+    return list(await asyncio.gather(*(_run(i) for i in items)))
 
 
 # --------------------------------------------------------------- generation ----
@@ -1047,7 +1064,8 @@ async def get_users_assigned_to_project(
 ) -> List[GetUsersAssignedToProjectOutput]:
     """
     Get list of users assigned to a project. Use this to show assignee options when
-    creating a defect.
+    creating or updating a defect, task, or todo — the picked user's empName goes into
+    assignedTo and their userId into assignedToUUID.
 
     Args:
         input (GetUsersAssignedToProjectInput): projectId — falls back to the configured default.
@@ -1343,35 +1361,40 @@ async def clone_test_run(input: CloneTestRunInput) -> ClonedTestRunOutput:
         raise Exception(f"Failed to clone test run: {resp['data']}")
 
 
-@mcp.tool("create_element")
-async def create_element(input: ElementCreationInput) -> ElementCreationOutput:
-    """
-    Create a new element.
+async def _create_one_element(el: ElementCreationInput) -> dict[str, Any]:
+    payload = el.model_dump(exclude={"token"}, mode="json", exclude_none=True)
+    payload["projectId"] = _project(el.projectId)
+    try:
+        resp = await client.post_backend("/elements/v1", payload)
+    except Exception as e:  # network error — report inline, don't sink the batch
+        return {"name": el.name, "status": "failed", "error": str(e)}
+    if resp["status_code"] != 200:
+        return {"name": el.name, "status": "failed", "error": str(resp["data"])}
+    data = resp["data"] or {}
+    return {
+        "name": str(data.get("name", el.name)),
+        "status": "created",
+        "id": str(data.get("id", "")),
+        "selector": str(data.get("selector", "")),
+        "createdBy": str(data.get("createdBy", "")),
+    }
 
-    Args:
-        input (ElementCreationInput): Input containing details for creating an element. The module in the input will be name of module and feature is UUID
 
-    Returns:
-        ElementCreationOutput: Output containing details of the created element.
+@mcp.tool("create_one_or_more_elements")
+async def create_one_or_more_elements(
+    elements: list[ElementCreationInput],
+) -> list[dict[str, Any]]:
     """
-    payload = input.model_dump(exclude={"token"}, mode="json", exclude_none=True)
-    print(f"Payload for creating element: {payload}")
-    resp = await client.post_backend(
-        f"/elements/v1",
-        payload,
-    )
-    if resp["status_code"] == 200:
-        data = resp["data"]
-        return ElementCreationOutput(
-            id=uuid.UUID(data.get("id", "")),
-            name=str(data.get("name", "")),
-            selector=str(data.get("selector", "")),
-            createdBy=str(data.get("createdBy", "")),
-        )
-    else:
-        raise Exception(
-            f"Failed to create element: {resp['data']} with payload: {payload}"
-        )
+    Create one or more elements (at most 5 requests in flight at once).
+
+    Each item: name, selector, testMode (Web/Mobile), feature (UUID), module (NAME),
+    createdBy (plain display name), projectId (falls back to plugin default).
+
+    Returns one result per input, in input order: {name, status: "created", id,
+    selector, createdBy} or {name, status: "failed", error}. A failure never stops the
+    rest of the batch. Reference created elements in steps as "el:<id>".
+    """
+    return await _gather_limited(elements, _create_one_element)
 
 
 @mcp.tool("upload_datafile")
@@ -1548,11 +1571,19 @@ async def wait_for_test_execution_completion(
                 else:
                     logs = data[-1].get("traceStack", "")
                 if status in ("Pass", "Fail", "Abort"):
+                    image_id = data[-1].get("image")
+                    # fetch image azure url when status is fail
+                    image_url = ""
+                    if status == 'Fail':
+                        resp = await client.get_backend(f"/chart/v1/download?key={image_id}")
+                        if resp['status_code'] == 200:
+                            image_url = resp['data']
                     return TestCaseResultOutput(
                         testCaseId=input.testCaseId,
                         status=status,
                         executeTime=data[-1].get("executeTime"),
                         traceStack=logs,
+                        imageUrl=image_url
                     )
             await asyncio.sleep(10)  # wait for 10 seconds before polling again
         else:
@@ -1564,13 +1595,22 @@ async def wait_for_test_execution_completion(
             )
 
 
-@mcp.tool("get_defects_with_filters")
-async def get_defects_with_filters(
-    input: GetDefectOrTaskDetailsByNameOrUniqueKeyInput,
-) -> List[GetDefectOrTaskDetailsOutput]:
-    """
-    Retrieves defects using filters like name, unique key, priority, status, state, assignedTo, assignedBy, and createdBy.
-    """
+# ------------------------------------------------------ defects / tasks / todos ----
+# The three item kinds share one REST shape on the backend:
+#   /api/{kind}/allWithPagination/{projectId}/{page}/{size}   search
+#   /api/{kind}/{id}  +  /api/{kind}/update/{id}              read + full-object PUT
+#   /api/{kind}/{id}/comments                                 read / add comments
+#   /api/{kind}/save                                          create
+
+_FORM_HEADERS = {"Content-Type": "application/x-www-form-urlencoded"}
+_KIND_LABEL = {"issues": "defect", "tasks": "task", "todos": "todo"}
+_KIND_ENVELOPE = {"issues": "issue", "tasks": "task", "todos": "todo"}
+
+
+async def _search_items(
+    kind: str, input: GetDefectOrTaskDetailsByNameOrUniqueKeyInput, page_size: int
+) -> list[dict[str, Any]]:
+    label = _KIND_LABEL[kind]
     params = {
         "searchTerm": input.identifier,
         "priority": input.priority,
@@ -1583,24 +1623,131 @@ async def get_defects_with_filters(
     }
     # Do not send optional filters that are not provided.
     params = {k: v for k, v in params.items() if v not in (None, "")}
-
     resp = await client.get_backend(
-        f"/api/issues/allWithPagination/{_project(input.projectId)}/0/100",
+        f"/api/{kind}/allWithPagination/{_project(input.projectId)}/0/{page_size}",
         params=params,
     )
-    if resp["status_code"] == 200:
-        defects = resp["data"].get("content", [])
-        if len(defects) == 0:
-            if input.identifier:
-                raise Exception(
-                    f"No defect found with name or unique key: {input.identifier}"
-                )
-            raise Exception("No defect found for the provided filters")
-        else:
-            return [GetDefectOrTaskDetailsOutput(**defect) for defect in defects]
+    if resp["status_code"] != 200:
+        raise Exception(f"Failed to retrieve {label}s: {resp['data']}")
+    data = resp["data"]
+    items = data.get("content", []) if isinstance(data, dict) else []
+    if not items:
+        if input.identifier:
+            raise Exception(f"No {label} found with name or unique key: {input.identifier}")
+        raise Exception(f"No {label} found for the provided filters")
+    return items
 
-    else:
-        raise Exception(f"Failed to retrieve defects: {resp['data']}")
+
+async def _merge_update(kind: str, item_id: uuid.UUID, updates: dict[str, Any]) -> str:
+    """GET the item, overlay the set fields, PUT the whole object back (the backend
+    replaces the entity, so unchanged scalar fields must be resent)."""
+    label = _KIND_LABEL[kind]
+    resp = await client.get_backend(f"/api/{kind}/{item_id}")
+    if resp["status_code"] != 200:
+        raise Exception(f"Failed to retrieve {label} details for update: {resp['data']}")
+    existing = resp["data"]
+    if not isinstance(existing, dict):
+        raise Exception(f"Unexpected {label} response format while preparing update payload")
+    # Some endpoints wrap the entity under a known envelope key.
+    for envelope_key in (_KIND_ENVELOPE[kind], "data", "content", "result"):
+        wrapped = existing.get(envelope_key)
+        if isinstance(wrapped, dict):
+            existing = wrapped
+            break
+    payload = {
+        key: value
+        for key, value in existing.items()
+        if value is not None
+        and key != "token"
+        and not isinstance(value, (dict, list, tuple, set))
+    }
+    payload.update(updates)
+    resp = await client.put_backend(
+        f"/api/{kind}/update/{item_id}", data=payload, headers=_FORM_HEADERS
+    )
+    if resp["status_code"] == 200:
+        return f"{label.capitalize()} with ID {item_id} updated successfully"
+    raise Exception(f"Failed to update {label}: {resp['data']}")
+
+
+async def _add_comment(kind: str, input: AddCommentToDefectOrTaskOrToDoInput) -> str:
+    label = _KIND_LABEL[kind]
+    payload = {
+        "taskId": str(input.issueId),  # the backend uses this field name for every kind
+        "commentText": input.commentText,
+        "commentedBy": input.commentedBy,
+    }
+    resp = await client.post_backend_data(
+        f"/api/{kind}/{input.issueId}/comments", data=payload, headers=_FORM_HEADERS
+    )
+    if resp["status_code"] == 200:
+        data = resp["data"] if isinstance(resp["data"], dict) else {}
+        return f"Comment added successfully to {label} {data.get('uniqueKey') or input.issueId}"
+    raise Exception(f"Failed to add comment to {label}: {resp['data']}")
+
+
+async def _get_comments(kind: str, item_id: uuid.UUID) -> List[GetCommentsOutput] | str:
+    label = _KIND_LABEL[kind]
+    resp = await client.get_backend(f"/api/{kind}/{item_id}/comments")
+    if resp["status_code"] != 200:
+        raise Exception(f"Failed to retrieve comments for {label}: {resp['data']}")
+    comments = resp["data"]
+    if isinstance(comments, dict):  # tolerate a paged/enveloped response
+        comments = comments.get("content") or comments.get("data") or []
+    if not comments:
+        return f"No comments found for the specified {label}."
+    return [GetCommentsOutput(**c) for c in comments if isinstance(c, dict)]
+
+
+def _as_list(data: Any) -> list[dict[str, Any]]:
+    """History endpoints return a list; tolerate a paged/enveloped dict too."""
+    if isinstance(data, dict):
+        data = data.get("content") or data.get("data") or []
+    return [d for d in (data or []) if isinstance(d, dict)]
+
+
+# ---------------------------------------------------------------- search ----
+
+
+@mcp.tool("get_defects_with_filters")
+async def get_defects_with_filters(
+    input: GetDefectOrTaskDetailsByNameOrUniqueKeyInput,
+) -> List[GetDefectOrTaskDetailsOutput]:
+    """
+    Retrieves defects using filters like name, unique key, priority, status, state, assignedTo, assignedBy, and createdBy.
+    """
+    items = await _search_items("issues", input, page_size=100)
+    return [GetDefectOrTaskDetailsOutput(**d) for d in items]
+
+
+@mcp.tool("get_tasks_with_filters")
+async def get_tasks_with_filters(
+    input: GetTasksWithFiltersInput,
+) -> List[GetTaskDetailsOutput]:
+    """
+    Retrieves tasks using filters like name, unique key, priority, status, state,
+    assignedTo, assignedBy, and createdBy. Use it to resolve a task's UUID before
+    update_task / add_comment_to_task.
+    """
+    items = await _search_items("tasks", input, page_size=100)
+    return [GetTaskDetailsOutput(**t) for t in items]
+
+
+@mcp.tool("get_todos_with_filters")
+async def get_todos_with_filters(
+    input: GetTasksWithFiltersInput,
+) -> List[GetTaskDetailsOutput]:
+    """
+    Retrieves todos using filters like name, unique key, priority, status, state,
+    assignedTo, assignedBy, and createdBy (todo statuses are the same as task statuses).
+    Use it to resolve a todo's UUID before update_todo / add_comment_to_todo.
+    """
+    items = await _search_items("todos", input, page_size=200)
+    return [GetTaskDetailsOutput(**t) for t in items]
+
+
+# --------------------------------------------------------------- defects ----
+
 
 @mcp.tool("get_defect_description_or_steps")
 async def get_defect_description_or_steps(input: GetDefectDescInput)-> GetDefectDescOutput:
@@ -1628,14 +1775,14 @@ async def get_defect_description_or_steps(input: GetDefectDescInput)-> GetDefect
 async def create_defect(input: CreateDefectInput) -> CreateDefectOutput:
     """Create a new defect with default values.
 
-    ⚠️  SKILL-SCOPED TOOL — only call after following `skills/create-defect/SKILL.md`
-    through Step 5 (assignee picker, confirmation), or from within the `defect-creator`
-    subagent. Do NOT call directly when the user asks to create/log a defect.
+    ⚠️  SKILL-SCOPED TOOL — only call after following `skills/manage-defect-or-task/SKILL.md`
+    through its confirmation step (assignee picker, user confirmation), or from within the
+    `defect-creator` subagent. Do NOT call directly when the user asks to create/log a defect.
 
     Args:
         input (CreateDefectInput): Input containing details for creating a defect.
         assignedBy defaults to createdBy when omitted. priority must be set explicitly
-        (Blocker / Critical / Major / Minor) based on defect impact — see create-defect skill.
+        (Blocker / Critical / Major / Minor) based on defect impact — see manage-defect-or-task skill.
 
     Returns:
         CreateDefectOutput: Output containing details of the created defect.
@@ -1643,16 +1790,11 @@ async def create_defect(input: CreateDefectInput) -> CreateDefectOutput:
     if not input.priority:
         raise ValueError(
             "priority is required — choose Blocker, Critical, Major, or Minor based on "
-            "defect impact (see create-defect skill Step 4)."
+            "defect impact (see the priority rubric in the manage-defect-or-task skill)."
         )
-    headers = {
-        "Content-Type": "application/x-www-form-urlencoded",
-    }
     payload = input.model_dump(exclude={"token"}, mode="json", exclude_none=True)
     resp = await client.post_backend_data(
-        f"/api/issues/save",
-        data=payload,
-        headers=headers,
+        "/api/issues/save", data=payload, headers=_FORM_HEADERS
     )
     if resp["status_code"] == 200:
         data = resp["data"]
@@ -1669,6 +1811,11 @@ async def create_defect(input: CreateDefectInput) -> CreateDefectOutput:
 async def update_defect(input: UpdateDefectInput) -> str:
     """
     Update an existing defect with the provided details in the input.
+
+    ⚠️  SKILL-SCOPED TOOL — only call after following `skills/manage-defect-or-task/SKILL.md`
+    through its confirmation step (assignee picker, user confirmation), or from within the
+    `defect-creator` subagent. Do NOT call directly when the user asks to update a defect.
+
     Only the status, state, priority, assignedTo(user name) and other fields provided in the input will be updated for the defect.
     The id field in the input is used to identify the defect to be updated.
 
@@ -1679,45 +1826,720 @@ async def update_defect(input: UpdateDefectInput) -> str:
     Returns:
         str: A message indicating the successful update of the defect.
     """
-    # first get the issue details using the id
-    resp = await client.get_backend(
-        f"api/issues/{input.id}",
-    )
-    if resp['status_code'] != 200:
-        raise Exception(f"Failed to retrieve defect details for update: {resp['data']}")
-
-    existing_issue = resp['data']
-    if not isinstance(existing_issue, dict):
-        raise Exception(
-            "Unexpected defect response format while preparing update payload"
-        )
-
-    # Some endpoints wrap the entity under a known envelope key.
-    for envelope_key in ("issue", "data", "content", "result"):
-        wrapped_issue = existing_issue.get(envelope_key)
-        if isinstance(wrapped_issue, dict):
-            existing_issue = wrapped_issue
-            break
-
-    incoming_updates = input.model_dump(
-        exclude={"token", "id"}, mode="json", exclude_none=True
+    return await _merge_update(
+        "issues", input.id, input.model_dump(exclude={"id"}, mode="json", exclude_none=True)
     )
 
-    payload = {
-        key: value
-        for key, value in existing_issue.items()
-        if value is not None
-        and key != "token"
-        and not isinstance(value, (dict, list, tuple, set))
+
+@mcp.tool("add_comment_to_defect")
+async def add_comment_to_defect(input: AddCommentToDefectOrTaskOrToDoInput) -> str:
+    """
+    Add a comment to an existing defect. Follow the comment flow in
+    `skills/manage-defect-or-task/SKILL.md` (find the defect, resolve commentedBy, confirm).
+
+    Args:
+        input (AddCommentToDefectOrTaskOrToDoInput):
+        issueId is the defect's UUID (resolve it with get_defects_with_filters when you
+        only have a name or unique key like DF-123). commentedBy is the author's plain
+        display name (empName from get_user_details_by_id_or_email_or_unique_key) —
+        never an email or UUID.
+
+    Returns:
+        str: A message confirming the comment was added.
+    """
+    return await _add_comment("issues", input)
+
+
+@mcp.tool("get_comments_for_defect")
+async def get_comments_for_defect(
+    input: GetDefectTaskToDoCommentsInput,
+) -> List[GetCommentsOutput] | str:
+    """
+    Get all comments on a defect (id = defect UUID — resolve via get_defects_with_filters).
+    Read these whenever discussing a defect's state, history, or next steps: comments often
+    hold the latest status, repro notes, and who is doing what.
+
+    Returns:
+        List[GetCommentsOutput] | str: the comments, or a message when there are none.
+    """
+    return await _get_comments("issues", input.id)
+
+
+# --------------------------------------------------------------- history ----
+
+
+@mcp.tool("get_history_of_task_or_defect_or_todo")
+async def get_history_of_given_item(
+    input: GetHistoryOfGivenItemInput,
+) -> List[GetHistoryOfGivenItemOutput]:
+    """
+    Get the change history of a defect or task or todo: every update made to it over time
+    (status/state/priority changes, reassignments, edits — who, what, when).
+
+    Use it when the user asks how an item got to its current state, who changed or
+    reassigned it, when it was reopened, or how long it has sat in a status. Not needed
+    for a plain "what's the status" question — the fields and comments answer that.
+
+    Args:
+        input (GetHistoryOfGivenItemInput): identifier = the item's UUID; itemType = defect | task | todo.
+
+    Returns:
+        List[GetHistoryOfGivenItemOutput]: history entries (empty list when there are none).
+    """
+    # Defects live under /api/issues, not /api/defects.
+    end_point = {"defect": "issues", "task": "tasks", "todo": "todos"}[input.itemType]
+    resp = await client.get_backend(f"/api/{end_point}/getHistory/{input.identifier}")
+    if resp["status_code"] != 200:
+        raise Exception(f"Failed to retrieve history for the given item: {resp['data']}")
+    return [GetHistoryOfGivenItemOutput(**h) for h in _as_list(resp["data"])]
+
+
+@mcp.tool("get_history_of_given_item_by_uuid")
+async def get_history_of_given_item_by_uuid(
+    input: GetHistoryOfGivenItemByUUIDInput,
+) -> List[GetHistoryOfGivenItemByUUIDOutput]:
+    """
+    Get the change history (audit trail) of any platform item by UUID — test case,
+    element, util, test run, module, feature, etc. For defects/tasks/todos prefer
+    get_history_of_task_or_defect_or_todo.
+
+    Typical uses: "what changed in this test case/element/util recently, and who changed
+    it?" — e.g. to check whether a newly failing test was edited just before it broke.
+
+    Args:
+        input (GetHistoryOfGivenItemByUUIDInput): id = the item's UUID (resolve names or
+        unique keys to a UUID with the matching lookup tool first).
+
+    Returns:
+        List[GetHistoryOfGivenItemByUUIDOutput]: history entries (empty list when there are none).
+    """
+    resp = await client.get_backend(f"/adminview/v1/get-transaction/{input.id}")
+    if resp["status_code"] != 200:
+        raise Exception(f"Failed to retrieve history for the given item: {resp['data']}")
+    return [GetHistoryOfGivenItemByUUIDOutput(**h) for h in _as_list(resp["data"])]
+
+
+# ----------------------------------------------------------------- tasks ----
+
+
+@mcp.tool("create_task")
+async def create_task(input: CreateTaskInput) -> str:
+    """
+    Create a single task from exactly the details provided (no AI). Not for bulk creation.
+
+    ⚠️  SKILL-SCOPED TOOL — only call after following `skills/manage-defect-or-task/SKILL.md`
+    through its confirmation step (assignee picker, user confirmation), or from within the
+    `defect-creator` subagent. Do NOT call directly when the user asks to create a task.
+
+    Args:
+        input (CreateTaskInput): projectId / companyId / userId come from config.json.
+        createdBy and every other *By / assignedTo field is a plain display name (empName
+        from get_user_details_by_id_or_email_or_unique_key) — never an email or UUID.
+        Pick the assignee via get_users_assigned_to_project and pass both assignedTo
+        (name) and assignedToUUID. module / feature are UUIDs — resolve them with
+        get_module_id_by_name_or_unique_key / get_feature_id_by_name_or_unique_key.
+        assignedBy defaults to createdBy; priority defaults to Minor; startDate to today
+        and targetDate to today + 3 days (dd-mm-yyyy).
+
+    Returns:
+        str: A message confirming the task was created.
+    """
+    # Unset fields are left out rather than sent as empty strings, which the backend
+    # would try to parse (e.g. "" for a sprint UUID).
+    payload = input.model_dump(mode="json", exclude_none=True)
+    resp = await client.post_backend_data(
+        "/api/tasks/save", data=payload, headers=_FORM_HEADERS
+    )
+    if resp["status_code"] == 200:
+        data = resp["data"] if isinstance(resp["data"], dict) else {}
+        key = data.get("uniqueKey")
+        suffix = f" ({key}, id {data.get('id')})" if key else ""
+        return f"Task '{input.title}' created successfully{suffix}."
+    raise Exception(f"Failed to create task: {resp['data']}")
+
+
+@mcp.tool("update_task")
+async def update_task(input: UpdateTaskInput) -> str:
+    """
+    Update an existing task. Only the fields set in the input change; everything else
+    is carried over from the task's current state.
+
+    ⚠️  SKILL-SCOPED TOOL — only call after following `skills/manage-defect-or-task/SKILL.md`
+    through its confirmation step (assignee picker, user confirmation), or from within the
+    `defect-creator` subagent. Do NOT call directly when the user asks to update a task.
+
+    Args:
+        input (UpdateTaskInput): id identifies the task. updatedBy is the display name of
+        the user making the change. assignedToUUID is always required: when reassigning,
+        pass the new assignee's name + UUID (from get_users_assigned_to_project); when
+        not, pass the current assignee's UUID so the assignment isn't changed.
+
+    Returns:
+        str: A message confirming the task was updated.
+    """
+    return await _merge_update(
+        "tasks", input.id, input.model_dump(exclude={"id"}, mode="json", exclude_none=True)
+    )
+
+
+@mcp.tool("add_comment_to_task")
+async def add_comment_to_task(input: AddCommentToDefectOrTaskOrToDoInput) -> str:
+    """
+    Add a comment to an existing task. Follow the comment flow in
+    `skills/manage-defect-or-task/SKILL.md` (find the task, resolve commentedBy, confirm).
+
+    Args:
+        input (AddCommentToDefectOrTaskOrToDoInput): issueId is the task's UUID.
+        commentedBy is the author's plain display name (empName) — never an email or UUID.
+
+    Returns:
+        str: A message confirming the comment was added.
+    """
+    return await _add_comment("tasks", input)
+
+
+@mcp.tool("get_comments_for_task")
+async def get_comments_for_task(
+    input: GetDefectTaskToDoCommentsInput,
+) -> List[GetCommentsOutput] | str:
+    """
+    Get all comments on a task (id = task UUID — resolve via get_tasks_with_filters).
+    Read these whenever discussing a task's state, history, or next steps: comments often
+    hold the latest status, blockers, and who is doing what.
+
+    Returns:
+        List[GetCommentsOutput] | str: the comments, or a message when there are none.
+    """
+    return await _get_comments("tasks", input.id)
+
+
+# ----------------------------------------------------------------- todos ----
+
+
+@mcp.tool("create_todo")
+async def create_todo(input: CreateToDoInput) -> CreateToDoOutput:
+    """
+    Create a single todo from exactly the details provided (no AI).
+
+    ⚠️  SKILL-SCOPED TOOL — only call after following `skills/manage-defect-or-task/SKILL.md`
+    through its confirmation step (assignee picker, user confirmation), or from within the
+    `defect-creator` subagent. Do NOT call directly when the user asks to create a todo.
+
+    Args:
+        input (CreateToDoInput): projectId / companyId / userId come from config.json.
+        createdBy / assignedTo / assignedBy / updatedBy are plain display names (empName)
+        — never an email or UUID. Pick the assignee via get_users_assigned_to_project and
+        pass both assignedTo (name) and assignedToUUID. assignedBy defaults to createdBy;
+        priority defaults to Minor; startDate to today and targetDate to today + 3 days
+        (dd-mm-yyyy). Todos have no module / feature.
+
+    Returns:
+        CreateToDoOutput: id, title, uniqueKey and status of the created todo.
+    """
+    payload = input.model_dump(mode="json", exclude_none=True)
+    resp = await client.post_backend_data(
+        "/api/todos/save", data=payload, headers=_FORM_HEADERS
+    )
+    if resp["status_code"] != 200:
+        raise Exception(f"Failed to create todo: {resp['data']}")
+    data = resp["data"] if isinstance(resp["data"], dict) else {}
+    return CreateToDoOutput(
+        id=str(data.get("id", "")),
+        title=str(data.get("title", input.title)),
+        uniqueKey=data.get("uniqueKey"),
+        status=str(data.get("status", "")),
+    )
+
+
+@mcp.tool("update_todo")
+async def update_todo(input: UpdateToDoInput) -> str:
+    """
+    Update an existing todo. Only the fields set in the input change; everything else
+    is carried over from the todo's current state.
+
+    ⚠️  SKILL-SCOPED TOOL — only call after following `skills/manage-defect-or-task/SKILL.md`
+    through its confirmation step (assignee picker, user confirmation), or from within the
+    `defect-creator` subagent. Do NOT call directly when the user asks to update a todo.
+
+    Args:
+        input (UpdateToDoInput): id identifies the todo. updatedBy is the display name of
+        the user making the change. assignedToUUID is always required: when reassigning,
+        pass the new assignee's name + UUID (from get_users_assigned_to_project); when
+        not, pass the current assignee's UUID so the assignment isn't changed.
+
+    Returns:
+        str: A message confirming the todo was updated.
+    """
+    return await _merge_update(
+        "todos", input.id, input.model_dump(exclude={"id"}, mode="json", exclude_none=True)
+    )
+
+
+@mcp.tool("add_comment_to_todo")
+async def add_comment_to_todo(input: AddCommentToDefectOrTaskOrToDoInput) -> str:
+    """
+    Add a comment to an existing todo. Follow the comment flow in
+    `skills/manage-defect-or-task/SKILL.md` (find the todo, resolve commentedBy, confirm).
+
+    Args:
+        input (AddCommentToDefectOrTaskOrToDoInput): issueId is the todo's UUID (resolve via
+        get_todos_with_filters). commentedBy is the author's plain display name (empName).
+
+    Returns:
+        str: A message confirming the comment was added.
+    """
+    return await _add_comment("todos", input)
+
+
+@mcp.tool("get_comments_for_todo")
+async def get_comments_for_todo(
+    input: GetDefectTaskToDoCommentsInput,
+) -> List[GetCommentsOutput] | str:
+    """
+    Get all comments on a todo (id = todo UUID — resolve via get_todos_with_filters).
+    Read these whenever discussing a todo's state or next steps.
+
+    Returns:
+        List[GetCommentsOutput] | str: the comments, or a message when there are none.
+    """
+    return await _get_comments("todos", input.id)
+
+
+# ------------------------------------------------------ test case / util updates ----
+
+
+class _UpdateError(Exception):
+    pass
+
+
+def _unwrap(data: Any) -> dict[str, Any]:
+    """Return the entity dict, tolerating a {"data"|"content"|...: {...}} envelope."""
+    if not isinstance(data, dict):
+        raise _UpdateError(f"Unexpected response format: {data!r}"[:300])
+    for key in ("data", "content", "result"):
+        if isinstance(data.get(key), dict):
+            return data[key]
+    return data
+
+
+async def _get_test_case(test_case_id: str) -> dict[str, Any]:
+    resp = await client.get_backend(f"/testcases/v1/get/{test_case_id}")
+    if resp["status_code"] != 200:
+        raise _UpdateError(f"Could not read test case {test_case_id}: {resp['data']}")
+    return _unwrap(resp["data"])
+
+
+async def _missing_refs(element_ids: list[str], util_ids: list[str]) -> list[str]:
+    """Return a description of every newly referenced element/util that doesn't exist."""
+
+    async def _el(eid: str) -> str | None:
+        r = await client.get_backend(f"/elements/v1/{eid}")
+        return None if r["status_code"] == 200 else f"element {eid}"
+
+    async def _ut(uid: str) -> str | None:
+        r = await client.get_backend(f"/utils/v1/get-util/{uid}")
+        return None if r["status_code"] == 200 else f"util {uid}"
+
+    found = await asyncio.gather(
+        *[_el(e) for e in element_ids], *[_ut(u) for u in util_ids]
+    )
+    return [m for m in found if m]
+
+
+def _apply_test_data(
+    current_raw: Any,
+    set_entries: list[TestDataEntry] | None,
+    remove_fields: list[str] | None,
+    removed_util_ids: list[str],
+) -> tuple[step_diff.TestDataRows, step_diff.TestDataRows, list[str]]:
+    """Return (old_rows, new_rows, dropped_override_keys)."""
+    old_rows = step_diff.parse_test_data(current_raw)
+    set_fields = {e.field: {"value": e.value, "type": e.type} for e in set_entries or []}
+    new_rows, dropped = step_diff.merge_test_data(
+        old_rows, set_fields, remove_fields, removed_util_ids
+    )
+    return old_rows, new_rows, dropped
+
+
+def _file_changes(current: list[Any] | None, new: list[uuid.UUID]) -> dict[str, Any]:
+    old_ids = [str(f) for f in current or []]
+    new_ids = [str(f) for f in new]
+    added, removed = step_diff.diff_ids(old_ids, new_ids)
+    if not added and not removed:
+        return {}
+    return {
+        "fileIds": step_diff.unique(new_ids),
+        "addedFileIds": added,
+        "removedFileIds": removed,
     }
-    payload.update(incoming_updates)
 
-    resp = await client.put_backend(
-        f"api/issues/update/{input.id}",
-        payload=payload,
-    )
-    if resp['status_code'] == 200:
-        return f"Defect with ID {input.id} updated successfully"
-    else:
-        raise Exception(f"Failed to update defect: {resp['data']}")
 
+async def _update_one_test_case(tc: UpdateTestCaseInput) -> dict[str, Any]:
+    tc_id = str(tc.id)
+    result: dict[str, Any] = {"id": tc_id, "status": "failed"}
+    warnings: list[str] = []
+    try:
+        current = await _get_test_case(tc_id)
+        result["uniqueKey"] = current.get("uniqueKey")
+        result["testCaseName"] = current.get("testCaseName")
+
+        payload: dict[str, Any] = {"id": tc_id, "userName": tc.userName}
+        for f in ("testCaseName", "description", "severity", "testMethod"):
+            val = getattr(tc, f)
+            if val is not None and val != current.get(f):
+                payload[f] = val
+
+        # -- steps → element/util link diffs (Swagger names: elements / utils)
+        old_steps = step_diff.normalize_steps(current.get("testSteps"))
+        new_steps = old_steps
+        removed_utils: list[str] = []
+        if tc.testSteps is not None:
+            new_steps = step_diff.normalize_steps(tc.testSteps)
+        if new_steps != old_steps:
+            new_el = step_diff.extract_element_ids(new_steps)
+            new_ut = step_diff.extract_util_ids(new_steps)
+            added_el, removed_el = step_diff.diff_ids(
+                step_diff.extract_element_ids(old_steps), new_el
+            )
+            added_ut, removed_utils = step_diff.diff_ids(
+                step_diff.extract_util_ids(old_steps), new_ut
+            )
+            missing = await _missing_refs(added_el, added_ut)
+            if missing:
+                raise _UpdateError(
+                    "New steps reference items that don't exist: " + ", ".join(missing)
+                )
+            payload.update(
+                testSteps=new_steps,
+                elements=new_el,
+                utils=new_ut,
+                addedElementIds=added_el,
+                removedElementIds=removed_el,
+                addedUtilIds=added_ut,
+                removedUtilIds=removed_utils,
+            )
+            result.update(
+                addedElementIds=added_el,
+                removedElementIds=removed_el,
+                addedUtilIds=added_ut,
+                removedUtilIds=removed_utils,
+            )
+
+        if tc.fileIds is not None:
+            payload.update(_file_changes(current.get("fileIds"), tc.fileIds))
+
+        # -- test data: backend replaces it wholesale, so send the merged full set
+        new_rows = None
+        if tc.setTestData or tc.removeTestDataFields or removed_utils:
+            old_rows, rows, dropped = _apply_test_data(
+                current.get("testData"), tc.setTestData, tc.removeTestDataFields,
+                removed_utils,
+            )
+            if dropped:
+                warnings.append(
+                    "Dropped test data overrides for removed utils: " + ", ".join(dropped)
+                )
+            if rows != old_rows:
+                new_rows = rows
+                payload.update(step_diff.to_test_data_payload(rows))
+
+        if tc.testSteps is not None:
+            try:
+                rows_now = (
+                    new_rows
+                    if new_rows is not None
+                    else step_diff.parse_test_data(current.get("testData"))
+                )
+            except ValueError:
+                rows_now = []
+            keys = set().union(*rows_now) if rows_now else set()
+            missing_ph = [p for p in step_diff.extract_placeholders(new_steps) if p not in keys]
+            if missing_ph:
+                warnings.append(
+                    "Steps use placeholders with no test data value: "
+                    + ", ".join(f"<{p}>" for p in missing_ph)
+                )
+
+        if set(payload) == {"id", "userName"}:
+            result["status"] = "unchanged"
+            return result
+
+        resp = await client.patch_backend("/testcases/v1/update", payload)
+        if resp["status_code"] != 200:
+            raise _UpdateError(f"Update rejected ({resp['status_code']}): {resp['data']}")
+
+        # -- read back: the backend has silently dropped writes before
+        after = await _get_test_case(tc_id)
+        problems: list[str] = []
+        if "testSteps" in payload and step_diff.normalize_steps(after.get("testSteps")) != new_steps:
+            problems.append("testSteps")
+        for f in ("testCaseName", "description", "severity", "testMethod"):
+            if f in payload and after.get(f) != payload[f]:
+                problems.append(f)
+        if new_rows is not None:
+            try:
+                if step_diff.parse_test_data(after.get("testData")) != new_rows:
+                    problems.append("testData")
+            except ValueError:
+                problems.append("testData")
+        if problems:
+            result["status"] = "unverified"
+            warnings.append(
+                "Update returned 200 but read-back differs for: " + ", ".join(problems)
+            )
+        else:
+            result["status"] = "updated"
+        result["updatedFields"] = sorted(
+            k for k in payload if k in (
+                "testSteps", "testCaseName", "description", "severity", "testMethod",
+                "testData", "fileIds",
+            )
+        )
+    except Exception as e:
+        result["error"] = str(e)
+    if warnings:
+        result["warnings"] = warnings
+    return result
+
+
+@mcp.tool()
+async def update_one_or_more_test_cases(
+    test_cases: list[UpdateTestCaseInput],
+) -> list[dict[str, Any]]:
+    """
+    Update existing test cases (PATCH /testcases/v1/update), at most 5 at a time.
+
+    ONLY call this from the update-test-case skill, after the user has seen the diff
+    and confirmed it.
+
+    Per test case, set only what changes: testSteps (the COMPLETE new step list),
+    testCaseName, description (<=300 chars), severity, testMethod, setTestData /
+    removeTestDataFields (merged into the existing test data, which is resent in full),
+    fileIds (complete new list). userName must be a plain display name (empName).
+
+    Element/util links are computed from old vs new steps — never pass them. New
+    el:/util references are checked to exist before sending. Override keys
+    (<field>_iN_<util-uuid>) of utils removed from the steps are dropped.
+
+    Every update is read back. Returns one result per input, in order, with status
+    "updated" | "unchanged" | "unverified" (200 but read-back differs) | "failed",
+    plus uniqueKey, added/removed element & util IDs, warnings, and error.
+    """
+    return await _gather_limited(test_cases, _update_one_test_case)
+
+
+async def _find_util(
+    unique_key: str | None, util_id: str | None, project_id: str
+) -> dict[str, Any]:
+    """Look a util up through get-all-utils (the read that returns featureId,
+    utilTestCaseSteps, testData and elementIds)."""
+    query = unique_key
+    if not query:
+        r = await client.get_backend(f"/utils/v1/get-util/{util_id}")
+        if r["status_code"] != 200:
+            raise _UpdateError(f"Could not read util {util_id}: {r['data']}")
+        query = _unwrap(r["data"]).get("utilName")
+        if not query:
+            raise _UpdateError(f"Util {util_id} has no name to search by")
+    params = {
+        "query": query, "testMode": "", "feature": "", "module": "",
+        "page": 0, "size": 50, "status": "false", "deleted": "false",
+    }
+    r = await client.get_backend(f"/utils/v1/get-all-utils/{project_id}", params=params)
+    if r["status_code"] != 200:
+        raise _UpdateError(f"Could not search utils: {r['data']}")
+    for item in (r["data"] or {}).get("content", []):
+        if unique_key and str(item.get("uniqueKey", "")).lower() != unique_key.lower():
+            continue
+        if util_id and str(item.get("id", "")).lower() != util_id.lower():
+            continue
+        return item
+    raise _UpdateError(f"Util not found: {unique_key or util_id}")
+
+
+async def _update_one_util(u: UpdateUtilInput) -> dict[str, Any]:
+    result: dict[str, Any] = {"uniqueKey": u.uniqueKey, "id": str(u.id) if u.id else None,
+                              "status": "failed"}
+    warnings: list[str] = []
+    try:
+        project_id = _project(u.projectId)
+        util = await _find_util(u.uniqueKey, str(u.id) if u.id else None, project_id)
+        util_id = str(util["id"])
+        result.update(id=util_id, uniqueKey=util.get("uniqueKey"), utilName=util.get("utilName"))
+        if not util.get("featureId"):
+            raise _UpdateError("Util has no featureId in the backend response")
+
+        old_steps = step_diff.normalize_steps(util.get("utilTestCaseSteps"))
+        new_steps = old_steps
+        if u.utilTestCaseSteps is not None:
+            new_steps = step_diff.normalize_steps(u.utilTestCaseSteps)
+
+        # UpdateUtilDto requires these on every call, changed or not.
+        payload: dict[str, Any] = {
+            "id": util_id,
+            "projectId": str(util.get("projectId") or project_id),
+            "utilName": util.get("utilName"),
+            "testMode": util.get("testMode"),
+            "module": util.get("module"),
+            "feature": str(util["featureId"]),
+            "utilTestCaseSteps": new_steps,
+            "userName": u.userName,
+        }
+        changed = False
+
+        if new_steps != old_steps:
+            changed = True
+            new_el = step_diff.extract_element_ids(new_steps)
+            # The util read returns its linked elementIds — diff against those.
+            old_el = util.get("elementIds") or step_diff.extract_element_ids(old_steps)
+            added_el, removed_el = step_diff.diff_ids(old_el, new_el)
+            missing = await _missing_refs(added_el, [])
+            if missing:
+                raise _UpdateError(
+                    "New steps reference items that don't exist: " + ", ".join(missing)
+                )
+            payload.update(
+                elementIds=new_el, addedElementIds=added_el, removedElementIds=removed_el
+            )
+            result.update(addedElementIds=added_el, removedElementIds=removed_el)
+
+        if u.fileIds is not None:
+            fc = _file_changes(util.get("fileIds"), u.fileIds)
+            if fc:
+                changed = True
+                payload.update(fc)
+
+        new_rows = None
+        if u.setTestData or u.removeTestDataFields:
+            old_rows, rows, _ = _apply_test_data(
+                util.get("testData"), u.setTestData, u.removeTestDataFields, []
+            )
+            if rows != old_rows:
+                changed = True
+                new_rows = rows
+                payload["testData"] = step_diff.to_test_data_payload(rows)["testData"]
+
+        if not changed:
+            result["status"] = "unchanged"
+            return result
+
+        resp = await client.patch_backend("/utils/v1/update", payload)
+        if resp["status_code"] != 200:
+            raise _UpdateError(f"Update rejected ({resp['status_code']}): {resp['data']}")
+
+        after = await _find_util(util.get("uniqueKey"), util_id, project_id)
+        problems = []
+        if step_diff.normalize_steps(after.get("utilTestCaseSteps")) != new_steps:
+            problems.append("utilTestCaseSteps")
+        if new_rows is not None:
+            try:
+                if step_diff.parse_test_data(after.get("testData")) != new_rows:
+                    problems.append("testData")
+            except ValueError:
+                problems.append("testData")
+        if problems:
+            result["status"] = "unverified"
+            warnings.append(
+                "Update returned 200 but read-back differs for: " + ", ".join(problems)
+            )
+        else:
+            result["status"] = "updated"
+    except Exception as e:
+        result["error"] = str(e)
+    if warnings:
+        result["warnings"] = warnings
+    return result
+
+
+@mcp.tool()
+async def update_one_or_more_utils(utils: list[UpdateUtilInput]) -> list[dict[str, Any]]:
+    """
+    Update existing utils (PATCH /utils/v1/update), at most 5 at a time.
+
+    ONLY call this from the update-test-case skill, after the user has confirmed —
+    a util change affects EVERY test case that calls it.
+
+    Identify each util by uniqueKey (e.g. "Util-03890", preferred) or id. Set only what
+    changes: utilTestCaseSteps (COMPLETE new list; 'execute util' is rejected — a util
+    can't call a util), setTestData / removeTestDataFields (the util's default data),
+    fileIds (complete new list). userName must be a plain display name (empName).
+
+    projectId/utilName/testMode/module/feature are filled from the current util.
+    Element links are diffed against the util's current elementIds. Every update is
+    read back. Returns one result per input with status "updated" | "unchanged" |
+    "unverified" | "failed".
+    """
+    return await _gather_limited(utils, _update_one_util)
+
+
+@mcp.tool()
+async def get_util_or_element_dependencies(
+    kind: Literal["util", "element"], ids: list[str]
+) -> list[dict[str, Any]]:
+    """
+    List what depends on each util or element: test cases, test runs, test suites,
+    utils, features (lists of names/keys as the backend returns them).
+
+    Call this before editing a shared util (update_one_or_more_utils) or element
+    (update_element) to show the user every test case the change will affect.
+    Returns one result per ID; errors are reported inline.
+    """
+    path = "/utils/v1/dependency/{}" if kind == "util" else "/elements/v1/{}/test-cases"
+
+    async def _one(item_id: str) -> dict[str, Any]:
+        resp = await client.get_backend(path.format(item_id))
+        if resp["status_code"] != 200:
+            return {"id": item_id, "error": f"Failed to fetch dependencies: {resp['data']}"}
+        data = resp["data"] or {}
+        return {
+            "id": item_id,
+            **{
+                k: data.get(k) or []
+                for k in ("testCases", "testRuns", "testSuites", "utils", "features")
+            },
+        }
+
+    return list(await asyncio.gather(*[_one(i) for i in ids]))
+
+
+@mcp.tool()
+async def get_test_case_details(test_case_ids: list[str]) -> list[dict[str, Any]]:
+    """
+    Read the full current content of one or more test cases by UUID
+    (GET /testcases/v1/get/{id}): name, description, severity, testMethod, testMode,
+    steps (one per item), parsed test data rows, fileIds, and the element/util IDs the
+    steps reference.
+
+    Use this before drafting an update with update_one_or_more_test_cases — the update
+    takes the COMPLETE new step list. Errors are reported inline per ID.
+    """
+
+    async def _one(tc_id: str) -> dict[str, Any]:
+        try:
+            tc = await _get_test_case(tc_id)
+        except Exception as e:
+            return {"id": tc_id, "error": str(e)}
+        steps = step_diff.normalize_steps(tc.get("testSteps"))
+        try:
+            test_data: Any = step_diff.parse_test_data(tc.get("testData"))
+        except ValueError:
+            test_data = tc.get("testData")  # raw — couldn't parse
+        return {
+            "id": tc.get("id", tc_id),
+            "uniqueKey": tc.get("uniqueKey"),
+            "testCaseName": tc.get("testCaseName"),
+            "description": tc.get("description"),
+            "module": tc.get("module"),
+            "feature": tc.get("feature"),
+            "featureId": tc.get("featureId"),
+            "severity": tc.get("severity"),
+            "testMode": tc.get("testMode"),
+            "testMethod": tc.get("testMethod"),
+            "testSteps": steps.split("\n") if steps else [],
+            "testData": test_data,
+            "fileIds": tc.get("fileIds") or [],
+            "elementIds": step_diff.extract_element_ids(steps),
+            "utilIds": step_diff.extract_util_ids(steps),
+        }
+
+    return list(await asyncio.gather(*[_one(i) for i in test_case_ids]))

@@ -137,6 +137,19 @@ Generate only for the selected scope. Track coverage in
 | Auth | Register | Pending | — | — |
 ```
 
+## Step 2a — Existing test cases? (requirement change vs new feature)
+
+For each selected module/feature, call `get_test_cases_with_filters` with `moduleName` /
+`featureName`. If test cases **already exist** and the input is a *change* to that feature
+(revised story, updated spec, "X now does Y"), ask:
+
+> "[Feature] already has N test cases. Is this a change to the existing requirement?
+> If so, I'll update the affected test cases instead of creating duplicates."
+
+- **Yes** → switch to `skills/update-test-case/SKILL.md` **Mode B**. It hands genuinely new
+  scenarios (`ADDED` items) back to this skill, scoped to just those items.
+- **No** (new feature, or the user wants fresh cases) → continue with Step 2b.
+
 ## Step 2b — Resolve existing utils
 
 Before generating test cases, check whether the user named any existing utils in their prompt (by util name or unique key, e.g. "use the login util" or "Util-00123").

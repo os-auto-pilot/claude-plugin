@@ -14,7 +14,7 @@ platform's capabilities as tools:
 | Component | Purpose |
 |---|---|
 | `server/` | Bundled MCP server — a thin HTTP client over the platform (`:8000`) and execution engine (`:3232`). No business logic; the backends do the work. |
-| `skills/` | Workflow playbooks: `create-tests`, `run-tests`, `mobile-testing`, `analyze-run`, `create-defect`. Claude invokes them automatically or via `/`. |
+| `skills/` | Workflow playbooks: `create-tests`, `run-tests`, `mobile-testing`, `analyze-run`, `manage-defect-or-task`. Claude invokes them automatically or via `/`. |
 | `agents/` | Subagents: `test-author`, `test-runner`, `failure-analyst`, `defect-creator`. |
 | `.mcp.json` | Registers the MCP server, started through `server/venv_launcher.py` (API key read from workspace `.env` at runtime). |
 | `hooks/hooks.json` | SessionStart: builds the server's persistent venv under `${CLAUDE_PLUGIN_DATA}/venvs/` and registers the server with Claude Desktop. |
@@ -60,6 +60,10 @@ means it lacks the scope for that action.
 **Test Case Authoring**
 `create_test_cases`, `analyze_test_steps`, `save_claude_test_cases`, `create_test_case_from_defect`
 
+**Test Case & Util Updates** (via the `update-test-case` skill)
+`get_test_case_details`, `update_one_or_more_test_cases`, `update_one_or_more_utils`,
+`get_util_or_element_dependencies`
+
 **Test Execution**
 `run_tests`, `run_test_case`, `get_run_status`, `stop_tests`, `wait_for_test_execution_completion`
 
@@ -69,17 +73,22 @@ means it lacks the scope for that action.
 `get_test_cases_uuid_by_unique_keys`
 
 **Failure Analysis**
-`fetch_test_run_results`, `fetch_test_run_failure_details`, `fetch_element_details`
+`fetch_test_run_results`, `fetch_test_run_failure_details`, `fetch_element_details`,
+`get_history_of_given_item_by_uuid`
 
-**Defects**
-`get_defects_with_filters`, `create_defect`, `get_users_assigned_to_project` 
+**Defects, Tasks & Todos**
+`get_defects_with_filters`, `create_defect`, `update_defect`, `add_comment_to_defect`,
+`get_tasks_with_filters`, `create_task`, `update_task`, `add_comment_to_task`,
+`get_comments_for_defect`, `get_comments_for_task`, `get_history_of_task_or_defect_or_todo`,
+`get_todos_with_filters`, `create_todo`, `update_todo`, `add_comment_to_todo`, `get_comments_for_todo`,
+`get_users_assigned_to_project`
 
 **Projects & Modules**
 `get_project_id_by_name`, `get_projects_assigned_to_user`, `create_module`,
 `get_module_id_by_name_or_unique_key`, `create_feature`, `get_feature_id_by_name_or_unique_key`
 
 **Elements**
-`create_element`, `update_element`, `get_element_id_by_name_or_unique_key`
+`create_one_or_more_elements`, `update_element`, `get_element_id_by_name_or_unique_key`
 
 **Users & Environments**
 `get_user_details_by_id_or_email_or_unique_key`, `get_environments_assigned_to_user`,

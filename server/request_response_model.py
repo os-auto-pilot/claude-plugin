@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta
 import re
-from typing import List, Literal, Optional
+from typing import List, Literal, Optional, Union
 import uuid
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -1184,6 +1184,10 @@ class TestCaseResultOutput(BaseModel):
         ...,
         description="Complete log of test case with each test step and its execution status",
     )
+    imageUrl: str = Field(
+        ...,
+        description="Screenshot url of the failed test case"
+    )
 
 
 class TestDataEntry(BaseModel):
@@ -1460,6 +1464,9 @@ class GetDefectOrTaskDetailsOutput(BaseModel):
     assignedTo: Optional[str] = Field(
         None, description="Name of the user to whom the defect or task is assigned"
     )
+    assignedToUUID: Optional[str] = Field(
+        None, description="UUID of the current assignee, when the backend returns it"
+    )
     createdBy: Optional[str] = Field(
         None, description="Name of the user who created the defect or task"
     )
@@ -1551,6 +1558,9 @@ class UtilOutput(BaseModel):
     feature: Optional[str] = Field(None, description="Feature name the util belongs to")
     featureId: Optional[uuid.UUID] = Field(
         None, description="UUID of the feature the util belongs to"
+    )
+    utilTestCaseSteps: Optional[str] = Field(
+        None, description="The util's steps as one string (lines separated by \\r\\n or \\n)"
     )
     testData: Optional[str] = Field(
         None, description="JSON-encoded test data for the util"
@@ -1783,7 +1793,6 @@ class UpdateDefectInput(BaseModel):
         ..., description="ID of the company for which the defect is being created"
     )
     userId: uuid.UUID = Field(..., description="ID of the user updating the defect")
-    token: str = Field(..., description="Authentication token for updating a defect")
     assignedToUUID: uuid.UUID = Field(..., description="UUID of the user to whom the defect is assigned")
 
 class CreateDefectOutput(BaseModel):
@@ -1804,4 +1813,578 @@ class GetDefectDescOutput(BaseModel):
     title: str = Field(..., description="Title of the defect")
     uniqueKey: str  = Field(..., description="Unique key of the defect ex: DF-09876")
     description: str = Field(..., description="Description or Reproducible steps of the defect")
-    
+
+
+class AddCommentToDefectOrTaskOrToDoInput(BaseModel):
+    """Input for adding a comment to an existing defect / task / to-do."""
+
+    issueId: uuid.UUID = Field(
+        ...,
+        description="ID (UUID) of the defect to comment on — resolve it via "
+        "get_defects_with_filters if you only have the name or unique key (e.g. DF-123)",
+    )
+    commentText: str = Field(..., min_length=1, description="Text of the comment")
+    commentedBy: str = Field(
+        ...,
+        description="Plain display name of the comment author (empName from "
+        "get_user_details_by_id_or_email_or_unique_key) — never an email or UUID",
+    )
+
+    @field_validator("commentText")
+    @classmethod
+    def _non_blank_comment(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("commentText must not be blank")
+        return v
+
+    @field_validator("commentedBy")
+    @classmethod
+    def _plain_name(cls, v: str) -> str:
+        v = (v or "").strip()
+        if not v:
+            raise ValueError("commentedBy is required")
+        return _check_person_name(v, "commentedBy")
+
+
+class GetDefectTaskToDoCommentsInput(BaseModel):
+    """Model representing the input for retrieving comments of a defect, task, or todo"""
+
+    id: uuid.UUID = Field(
+        ...,
+        description="ID of the defect, task, or todo for which comments will be retrieved",
+    )
+
+
+class GetCommentsOutput(BaseModel):
+    """Model representing the output for retrieving comments of a defect, task, or todo"""
+
+    commentText: str = Field(..., description="Text of the comment")
+    commentedBy: str = Field(..., description="Name of the user who added the comment")
+    commentedAt: str = Field(
+        ..., description="Date and time when the comment was added"
+    )
+
+
+class GetHistoryOfGivenItemInput(BaseModel):
+    """Input for the change history of a defect, task, or todo."""
+
+    identifier: uuid.UUID = Field(
+        ...,
+        description="UUID of the defect, task, or todo — resolve it via get_defects_with_filters / "
+        "get_tasks_with_filters / get_todos_with_filters if you only have a name or unique key",
+    )
+    itemType: Literal["defect", "task", "todo"] = Field(
+        ..., description="'defect' (/api/issues) or 'task' (/api/tasks) or 'todo' (/api/todos)"
+    )
+
+    @field_validator("itemType", mode="before")
+    @classmethod
+    def _lower(cls, v):
+        return v.lower() if isinstance(v, str) else v
+
+
+class GetHistoryOfGivenItemOutput(BaseModel):
+    """One field change on a defect/task/todo (from /api/{kind}/getHistory/{id}).
+    Other backend fields (e.g. taskId / todoId) are passed through."""
+
+    model_config = {"extra": "allow"}
+
+    fieldName: str | None = Field(None, description="Field that changed, e.g. status, priority")
+    oldValue: str | None = Field(None, description="Value before the change")
+    newValue: str | None = Field(None, description="Value after the change")
+    changedBy: str | None = Field(None, description="Display name of who made the change")
+    changedAt: str | None = Field(None, description="When the change was made (ISO timestamp)")
+
+
+class GetHistoryOfGivenItemByUUIDInput(BaseModel):
+    """Input for the generic change history (test case, element, util, test run, module…)."""
+
+    id: uuid.UUID = Field(
+        ...,
+        description="UUID of the item. If you only have a name or unique key, resolve the "
+        "UUID first with the matching lookup tool (e.g. get_test_cases_with_filters, "
+        "get_element_details_by_name_or_unique_key, fetch_util_details)",
+    )
+
+
+_MAX_CHANGES_CHARS = 2000
+
+
+class GetHistoryOfGivenItemByUUIDOutput(BaseModel):
+    """One audit entry (from /adminview/v1/get-transaction/{id}) for a test case, element,
+    util, run, module, feature… Other backend fields are passed through."""
+
+    model_config = {"extra": "allow"}
+
+    updatedBy: str | None = Field(None, description="Display name of who made the change")
+    updatedAt: str | None = Field(None, description="When the change was made (ISO timestamp)")
+    changes: str | None = Field(
+        None,
+        description="Human-readable summary of what changed, e.g. \"testMethod: 'A' -> 'B'\". "
+        f"Truncated to {_MAX_CHANGES_CHARS} chars — test data dumps can be huge",
+    )
+    referenceId: str | None = Field(None, description="UUID of the item the entry belongs to")
+
+    @field_validator("changes", mode="before")
+    @classmethod
+    def _truncate(cls, v):
+        if isinstance(v, str) and len(v) > _MAX_CHANGES_CHARS:
+            return v[:_MAX_CHANGES_CHARS] + f"… [truncated, {len(v)} chars total]"
+        return v
+
+
+def _check_person_name(v: str | None, field: str) -> str | None:
+    """Reject emails/UUIDs in fields the backend expects to hold a display name."""
+    if v is None:
+        return v
+    v = v.strip()
+    if "@" in v or _UUID_LIKE.match(v):
+        raise ValueError(
+            f"{field} must be a plain display name (empName from "
+            "get_user_details_by_id_or_email_or_unique_key), never an email or UUID"
+        )
+    return v
+
+
+def _default_comments() -> list[dict]:
+    return []
+
+
+def _must_be_empty_comments(v):
+    """Comments can't be set at create time (the save endpoints don't accept them) —
+    post them afterwards with add_comment_to_task / add_comment_to_todo."""
+    if v:
+        raise ValueError(
+            "comments must be empty on create — add comments afterwards with "
+            "add_comment_to_task / add_comment_to_todo"
+        )
+    return []
+
+
+_TASK_PERSON_FIELDS = (
+    "assignedTo", "createdBy", "assignedBy", "updatedBy",
+    "developedBy", "verifiedBy", "automatedBy", "reviewedBy",
+)
+
+TASK_PRIORITIES = Literal["Minor", "Major", "Blocker", "Critical"]
+TASK_STATES = Literal["Open", "Inprogress", "Reopened", "Closed", "Rejected"]
+TASK_STATUSES = Literal[
+    "Assigned", "Planned", "Work Started", "In Review", "In Test", "Reassigned",
+    "Need Rework", "Back to Dev", "Fixed", "Verified", "Automated", "Done", "Won't Do",
+]
+
+
+class CreateTaskInput(BaseModel):
+    """Model representing a Task"""
+
+    title: str = Field(..., description="Title of the task")
+    description: str = Field(..., description="Description of the task")
+    resolution: str | None = None
+    status: str | None = None
+    priority: TASK_PRIORITIES | None = "Minor"
+    testMode: Literal["Web", "CLI", "Mobile", "API"] = "Web"
+    state: str | None = None
+    projectId: uuid.UUID | None = Field(
+        ..., description="ID of the project for which the task is being created"
+    )
+    assignedTo: str | None = Field(
+        ..., description="Name of the user to whom the task is assigned"
+    )
+    userId: uuid.UUID | None = Field(
+        ..., description="ID of the user creating the task"
+    )
+    createdBy: str | None = Field(
+        ..., description="Name of the user creating the task"
+    )
+    comments: list[dict] = Field(
+        default_factory=_default_comments,
+        description="Always leave empty — the backend expects an empty list here; "
+        "add comments after creation with add_comment_to_task",
+    )
+    companyId: uuid.UUID | None = Field(
+        ..., description="ID of the company for which the task is being created"
+    )
+    assignedBy: str | None = Field(
+        ..., description="Name of the user assigning the task — defaults to createdBy when null"
+    )
+    updatedBy: str | None = Field(
+        ..., description="Name of the user updating the task"
+    )
+    developedBy: str | None = Field(
+        ..., description="Name of the user developing the task"
+    )
+    verifiedBy: str | None = Field(
+        ..., description="Name of the user verifying the task"
+    )
+    automatedBy: str | None = Field(
+        ..., description="Name of the user automating the task"
+    )
+    reviewedBy: str | None = Field(
+        ..., description="Name of the user reviewing the task"
+    )
+    type: str | None = "Task"
+    effort: str | None = None
+    dependency: str | None = None
+    module: uuid.UUID | None = Field(
+        ..., description="Module ID associated with the task"
+    )
+    feature: uuid.UUID | None = Field(
+        ..., description="Feature ID associated with the task"
+    )
+    sprint: uuid.UUID | None = Field(
+        default=None, description="Sprint ID associated with the task"
+    )
+    story: uuid.UUID | None = Field(
+        default=None, description="Story ID associated with the task"
+    )
+    targetDate: str | None = Field(
+        default_factory=lambda: (datetime.now() + timedelta(days=3)).strftime(
+            "%d-%m-%Y"
+        )
+    )
+    startDate: str | None = Field(
+        default_factory=lambda: datetime.now().strftime("%d-%m-%Y")
+    )
+    assignedToUUID: uuid.UUID = Field(..., description="UUID of the user to whom the task is assigned")
+
+    @field_validator(*_TASK_PERSON_FIELDS)
+    @classmethod
+    def _plain_names(cls, v, info):
+        return _check_person_name(v, info.field_name)
+
+    @field_validator("comments", mode="before")
+    @classmethod
+    def _empty_comments(cls, v):
+        return _must_be_empty_comments(v)
+
+    @model_validator(mode="after")
+    def _default_assigned_by(self) -> "CreateTaskInput":
+        if not self.assignedBy and self.createdBy:
+            self.assignedBy = self.createdBy
+        return self
+
+
+class UpdateTaskInput(BaseModel):
+    """Model representing the input for updating a task"""
+
+    id: uuid.UUID = Field(..., description="ID of the task to be updated")
+    state: TASK_STATES | None = Field(None, description="New state of the task")
+    status: TASK_STATUSES | None = Field(None, description="New status of the task")
+    priority: TASK_PRIORITIES | None = Field(None, description="Priority of the task")
+    assignedTo: str | None = Field(
+        None, description="Name of the user to whom the task is assigned"
+    )
+    updatedBy: str | None = Field(
+        ..., description="Name of the user updating the task"
+    )
+    developedBy: str | None = Field(
+        ..., description="Name of the user developing the task"
+    )
+    verifiedBy: str | None = Field(
+        ..., description="Name of the user verifying the task"
+    )
+    automatedBy: str | None = Field(
+        ..., description="Name of the user automating the task"
+    )
+    reviewedBy: str | None = Field(
+        ..., description="Name of the user reviewing the task"
+    )
+    targetDate: str | None = Field(None, description="Target date of the task")
+    companyId: uuid.UUID = Field(
+        ..., description="ID of the company for which the task is being created"
+    )
+    userId: uuid.UUID = Field(..., description="ID of the user updating the task")
+    assignedToUUID: uuid.UUID = Field(
+        ...,
+        description="UUID of the user to whom the task is assigned — when not "
+        "reassigning, pass the current assignee's UUID",
+    )
+
+    @field_validator(
+        "assignedTo", "updatedBy", "developedBy", "verifiedBy", "automatedBy", "reviewedBy"
+    )
+    @classmethod
+    def _plain_names(cls, v, info):
+        return _check_person_name(v, info.field_name)
+
+
+class CreateToDoInput(BaseModel):
+    """Model representing a ToDo"""
+
+    title: str = Field(..., description="Title of the todo")
+    description: str = Field(..., description="Description of the todo")
+    resolution: str | None = None
+    status: str | None = None
+    priority: TASK_PRIORITIES | None = "Minor"
+    state: str | None = None
+    projectId: uuid.UUID | None = Field(
+        ..., description="ID of the project for which the todo is being created"
+    )
+    assignedTo: str | None = Field(
+        ..., description="Name of the user to whom the todo is assigned"
+    )
+    userId: uuid.UUID | None = Field(
+        ..., description="ID of the user creating the todo"
+    )
+    createdBy: str | None = Field(
+        ..., description="Name of the user creating the todo"
+    )
+    comments: list[dict] = Field(
+        default_factory=_default_comments,
+        description="Always leave empty — the backend expects an empty list here; "
+        "add comments after creation with add_comment_to_todo",
+    )
+    companyId: uuid.UUID | None = Field(
+        ..., description="ID of the company for which the todo is being created"
+    )
+    assignedBy: str | None = Field(
+        ..., description="Name of the user assigning the todo — defaults to createdBy when null"
+    )
+    updatedBy: str | None = Field(
+        ..., description="Name of the user updating the todo"
+    )
+    type: str | None = "ToDo"
+    effort: str | None = None
+    dependency: str | None = None
+    targetDate: str | None = Field(
+        default_factory=lambda: (datetime.now() + timedelta(days=3)).strftime(
+            "%d-%m-%Y"
+        )
+    )
+    startDate: str | None = Field(
+        default_factory=lambda: datetime.now().strftime("%d-%m-%Y")
+    )
+    assignedToUUID: uuid.UUID = Field(..., description="UUID of the user to whom the todo is assigned")
+
+    @field_validator("assignedTo", "createdBy", "assignedBy", "updatedBy")
+    @classmethod
+    def _plain_names(cls, v, info):
+        return _check_person_name(v, info.field_name)
+
+    @field_validator("comments", mode="before")
+    @classmethod
+    def _empty_comments(cls, v):
+        return _must_be_empty_comments(v)
+
+    @model_validator(mode="after")
+    def _default_assigned_by(self) -> "CreateToDoInput":
+        if not self.assignedBy and self.createdBy:
+            self.assignedBy = self.createdBy
+        return self
+
+
+class CreateToDoOutput(BaseModel):
+    """Model representing the output for creating a ToDo"""
+
+    id: str = Field(..., description="ID of the created todo")
+    title: str = Field(..., description="Title of the created todo")
+    uniqueKey: str | None = Field(
+        None, description="Unique key generated for the created todo"
+    )
+    status: str = Field(..., description="Status of the created todo")
+
+
+class UpdateToDoInput(BaseModel):
+    """Model representing the input for updating a todo"""
+
+    id: uuid.UUID = Field(..., description="ID of the todo to be updated")
+    state: TASK_STATES | None = Field(None, description="New state of the todo")
+    status: TASK_STATUSES | None = Field(None, description="New status of the todo")
+    priority: TASK_PRIORITIES | None = Field(None, description="Priority of the todo")
+    assignedTo: str | None = Field(
+        None, description="Name of the user to whom the todo is assigned"
+    )
+    updatedBy: str | None = Field(
+        ..., description="Name of the user updating the todo"
+    )
+    targetDate: str | None = Field(None, description="Target date of the todo")
+    companyId: uuid.UUID = Field(
+        ..., description="ID of the company the todo belongs to"
+    )
+    userId: uuid.UUID = Field(..., description="ID of the user updating the todo")
+    assignedToUUID: uuid.UUID = Field(
+        ...,
+        description="UUID of the user to whom the todo is assigned — when not "
+        "reassigning, pass the current assignee's UUID",
+    )
+
+    @field_validator("assignedTo", "updatedBy")
+    @classmethod
+    def _plain_names(cls, v, info):
+        return _check_person_name(v, info.field_name)
+
+
+ALLOWED_TASK_STATUSES = set(TASK_STATUSES.__args__)
+
+
+class GetTasksWithFiltersInput(GetDefectOrTaskDetailsByNameOrUniqueKeyInput):
+    """Same filters as the defect search, but status is checked against task statuses."""
+
+    status: Optional[str] = Field(
+        None,
+        description="Status filter. Single or comma-separated values from: "
+        + ", ".join(TASK_STATUSES.__args__),
+    )
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def validate_status_csv(cls, value: Optional[str]) -> Optional[str]:
+        normalized = _normalize_csv_filter(value)
+        if normalized is None:
+            return None
+        invalid = [s for s in normalized.split(",") if s not in ALLOWED_TASK_STATUSES]
+        if invalid:
+            raise ValueError(
+                f"Invalid task status value(s): {', '.join(invalid)}. "
+                f"Allowed values: {', '.join(sorted(ALLOWED_TASK_STATUSES))}"
+            )
+        return normalized
+
+
+class GetTaskDetailsOutput(GetDefectOrTaskDetailsOutput):
+    """Task search result — status is free text so any task status parses."""
+
+    status: Optional[str] = Field(None, description="Status of the task")
+
+
+# ------------------------------------------------------ test case / util updates ----
+
+TEST_METHODS = Literal[
+    "Functional +Ve", "Functional -Ve", "Scalability", "Performance", "Load", "Soak",
+    "Security", "Vunerability", "Penatration", "Use Case", "Other",
+]  # spelling matches the backend enum (UpdateTestCaseDto.testMethod) exactly
+
+_UUID_LIKE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def _check_display_name(v: str) -> str:
+    v = (v or "").strip()
+    if not v:
+        raise ValueError("userName is required")
+    if "@" in v or _UUID_LIKE.match(v):
+        raise ValueError(
+            "userName must be a plain display name (empName from "
+            "get_user_details_by_id_or_email_or_unique_key), never an email or UUID"
+        )
+    return v
+
+
+def _join_steps(v):
+    if isinstance(v, list):
+        return "\n".join(str(s) for s in v)
+    return v
+
+
+class UpdateTestCaseInput(BaseModel):
+    """One test case update. Only the fields you set are changed.
+
+    Element/util link lists (elements, utils, added*/removed*) are computed by the
+    tool from the old vs new steps — never supply them.
+    """
+
+    id: uuid.UUID = Field(..., description="UUID of the test case to update")
+    userName: str = Field(
+        ..., description="Plain display name (empName) of the user making the update"
+    )
+    testSteps: Optional[Union[str, List[str]]] = Field(
+        None,
+        description="The COMPLETE new step list (one step per item, or one newline-joined "
+        "string) in autopilot format. Omit to keep the current steps.",
+    )
+    testCaseName: Optional[str] = Field(None, min_length=3, max_length=80)
+    description: Optional[str] = Field(None, min_length=3, max_length=300)
+    severity: Optional[Literal["Minor", "Major", "Blocker", "Critical"]] = None
+    testMethod: Optional[TEST_METHODS] = None
+    setTestData: Optional[List[TestDataEntry]] = Field(
+        None,
+        description="Test data fields to add or change (applied to every data row). "
+        "Util overrides use <field>_i<N>_<util-uuid>.",
+    )
+    removeTestDataFields: Optional[List[str]] = Field(
+        None, description="Test data field names to remove"
+    )
+    fileIds: Optional[List[uuid.UUID]] = Field(
+        None, description="The COMPLETE new list of attached data file IDs. Omit to keep."
+    )
+
+    @field_validator("userName")
+    @classmethod
+    def _user_name(cls, v: str) -> str:
+        return _check_display_name(v)
+
+    @field_validator("testSteps", mode="before")
+    @classmethod
+    def _steps(cls, v):
+        return _join_steps(v)
+
+    @model_validator(mode="after")
+    def _something_to_update(self):
+        if self.testSteps is not None and not str(self.testSteps).strip():
+            raise ValueError("testSteps cannot be empty")
+        if all(
+            getattr(self, f) is None
+            for f in (
+                "testSteps", "testCaseName", "description", "severity", "testMethod",
+                "setTestData", "removeTestDataFields", "fileIds",
+            )
+        ):
+            raise ValueError("Nothing to update — set at least one field")
+        return self
+
+
+class UpdateUtilInput(BaseModel):
+    """One util update. Identify the util by uniqueKey (preferred) or id."""
+
+    uniqueKey: Optional[str] = Field(None, description="Util unique key, e.g. 'Util-03890'")
+    id: Optional[uuid.UUID] = Field(None, description="Util UUID (as used in execute util)")
+    userName: str = Field(
+        ..., description="Plain display name (empName) of the user making the update"
+    )
+    projectId: Optional[uuid.UUID] = Field(
+        None, description="Project ID. Falls back to the plugin default when omitted."
+    )
+    utilTestCaseSteps: Optional[Union[str, List[str]]] = Field(
+        None,
+        description="The COMPLETE new step list for the util. Must NOT contain "
+        "'execute util' — a util can never call another util. Omit to keep.",
+    )
+    setTestData: Optional[List[TestDataEntry]] = Field(
+        None, description="The util's default test data fields to add or change"
+    )
+    removeTestDataFields: Optional[List[str]] = Field(
+        None, description="Util test data field names to remove"
+    )
+    fileIds: Optional[List[uuid.UUID]] = Field(
+        None, description="The COMPLETE new list of attached data file IDs. Omit to keep."
+    )
+
+    @field_validator("userName")
+    @classmethod
+    def _user_name(cls, v: str) -> str:
+        return _check_display_name(v)
+
+    @field_validator("utilTestCaseSteps", mode="before")
+    @classmethod
+    def _steps(cls, v):
+        return _join_steps(v)
+
+    @model_validator(mode="after")
+    def _validate(self):
+        if not self.uniqueKey and not self.id:
+            raise ValueError("Provide the util's uniqueKey or id")
+        if self.utilTestCaseSteps is not None:
+            if not str(self.utilTestCaseSteps).strip():
+                raise ValueError("utilTestCaseSteps cannot be empty")
+            if re.search(r"execute\s+util", str(self.utilTestCaseSteps), re.IGNORECASE):
+                raise ValueError(
+                    "A util cannot call another util — inline those steps instead of "
+                    "'execute util'"
+                )
+        if all(
+            getattr(self, f) is None
+            for f in ("utilTestCaseSteps", "setTestData", "removeTestDataFields", "fileIds")
+        ):
+            raise ValueError("Nothing to update — set at least one field")
+        return self

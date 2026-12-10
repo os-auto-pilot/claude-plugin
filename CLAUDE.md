@@ -57,18 +57,31 @@ value). Ask the user for it if it's genuinely unavailable.
 
 `get_autopilot_steps` — **only call this tool from within the `/analyze-requirements` skill**, during Step 2c before writing any autopilot steps. Never call it in any other skill, agent, or inline conversation.
 
-`create_defect` — **only call after reading and following `skills/create-defect/SKILL.md`
-through Step 5**, or from within the `defect-creator` subagent which enforces that flow.
-Never call inline when the user asks to "create a defect" / "log a bug" without completing
-assignee selection (`get_users_assigned_to_project`) and user confirmation first.
+`update_one_or_more_test_cases` / `update_one_or_more_utils` — **only call after following
+`skills/update-test-case/SKILL.md` through its diff + confirmation step.** Never edit a test
+case to hide a real product defect, and never change a util without first listing its
+dependents (`get_util_or_element_dependencies`) — a util change affects every test case
+that calls it.
+
+`create_defect` / `update_defect` / `create_task` / `update_task` / `create_todo` /
+`update_todo` — **only call after
+reading and following `skills/manage-defect-or-task/SKILL.md` through its confirmation
+step**, or from within the `defect-creator` subagent which enforces that flow. The assignee
+always comes from `get_users_assigned_to_project` (`empName` → `assignedTo`, `userId` →
+`assignedToUUID`) — never ask the user for a UUID. `add_comment_to_defect` /
+`add_comment_to_task` / `add_comment_to_todo` follow the same skill's comment flow (find
+item, confirm). Whenever an existing defect, task, or todo is discussed, updated, or
+commented on, also read its comments (`get_comments_for_defect` / `_task` / `_todo`) —
+they often hold the real latest state.
 
 ## Agent Delegation Rules
 
 When the user asks to analyze an Oniesoft test run (why it failed, compare runs, interpret a stack trace), always delegate to the `auto-pilot:failure-analyst` subagent via the Agent tool instead of calling MCP tools inline in the main conversation.
 
-When the user asks to create a defect, log a bug, or file an issue — or confirms defect
-creation after a test-run analysis — always delegate to the `auto-pilot:defect-creator`
-subagent instead of calling `create_defect` inline in the main conversation.
+When the user asks about, or asks to create, update, reassign, or comment on, a defect, task, or todo (log a
+bug, file an issue, create a task, change a status…) — or confirms defect creation after a
+test-run analysis — always delegate to the `auto-pilot:defect-creator` subagent instead of
+calling the defect/task/todo tools inline in the main conversation.
 
 ## Three-Phase Test Case Workflow
 
@@ -79,6 +92,13 @@ The core workflow for generating test cases is:
 | 1 | `/analyze-requirements` | Analyze requirement docs / Swagger / codebase → generate markdown test cases + utils |
 | 2 | `element-discoverer` agent | Enrich markdown with locators: web = Playwright/CSS/XPath (Playwright MCP allowed); mobile = Appium/Selenium xpath only. Mobile with no recording/codebase → selector value `selector`; never Playwright MCP or locator JSON |
 | 3 | `/push-to-autopilot` | Read enriched markdown → call `save_claude_utils` then `save_claude_test_cases` |
+
+**Keeping existing test cases current** — `/update-test-case` has two modes: **A** fixes
+tests after a failure analysis (test-side problems only, never to hide a product bug);
+**B** follows a requirement/spec change — finds impacted test cases, utils and elements,
+updates them, sends genuinely new scenarios back through Phases 1–3, and lists obsolete
+cases for the user (no deactivate/delete tool). `/analyze-requirements` Step 2a routes to
+Mode B when the feature already has test cases.
 
 ## Performance Test Case Workflow
 
@@ -136,10 +156,12 @@ password_i1_3fa85f64-5717-4562-b3fc-2c963f66afa6 = AdminPass@1
 | `skills/run-tests/SKILL.md` | Run test cases or test runs (incl. Performance load profile) |
 | `skills/schedule-test-run/SKILL.md` | Schedule an existing test run for a future date/time + environment |
 | `skills/analyze-run/SKILL.md` | Failure analysis workflow |
-| `skills/create-defect/SKILL.md` | Create defects from failures or manual triage |
+| `skills/manage-defect-or-task/SKILL.md` | View / create / update / comment on defects, tasks, and todos (assignee picker, confirmation); groups run failures into defects |
+| `skills/update-test-case/SKILL.md` | Update test cases / utils / elements — after a failure analysis (Mode A) or a requirement change (Mode B) |
+| `server/step_diff.py` | Pure helpers: parse step refs, diff element/util IDs, merge test data |
 | `agents/element-discoverer.md` | Phase 2 — web locators (Playwright/CSS/XPath) or mobile Appium/Selenium xpath; no recording/codebase on mobile → `selector` |
 | `agents/failure-analyst.md` | Deep failure triage (delegated, not inline) |
-| `agents/defect-creator.md` | Defect creation (delegated, not inline) |
+| `agents/defect-creator.md` | Defect, task & todo view/create/update/comment (delegated, not inline) |
 | `docs/backend-utils-create-from-claude.md` | Backend implementation spec for the util creation endpoint |
 | `skills/create-datafile/SKILL.md` | Generate + upload a CSV data file (standalone) |
 | `skills/performance-testing/SKILL.md` | Author performance/load test cases, zero-LLM push |
@@ -163,6 +185,32 @@ password_i1_3fa85f64-5717-4562-b3fc-2c963f66afa6 = AdminPass@1
 | `get_users_assigned_to_project` | List users on a project — assignee picker for defect creation |
 | `create_defect` | Log a defect; link failed test cases via `dependency` (comma-separated unique keys) |
 | `get_defects_with_filters` | Search existing defects by name, status, priority, assignee |
+| `get_tasks_with_filters` | Search existing tasks the same way (task status values) — resolves a task's UUID |
+| `create_todo` / `update_todo` / `add_comment_to_todo` | Todo equivalents — no module/feature; `update_todo` changes only state, status, priority, assignee, target date |
+| `get_todos_with_filters` | Search todos (task status values) — resolves a todo's UUID |
+| `get_comments_for_defect` / `_task` / `_todo` | All comments on an item by UUID — read them whenever an item is discussed |
+| `get_history_of_task_or_defect_or_todo` | Change history of a defect/task/todo (who changed what, when) — for "how did it get here" questions |
+| `get_history_of_given_item_by_uuid` | Audit trail of any item by UUID (test case, element, util, run, module, feature) |
+| `add_comment_to_defect` | Add a comment to a defect by UUID; `commentedBy` is a display name (`empName`), never an email/UUID |
+| `create_task` | Create one task (no AI); needs `assignedTo` + `assignedToUUID`, `module`/`feature` UUIDs; all `*By`/`assignedTo` are display names |
+| `update_task` | Update a task by UUID — merges onto current state; `assignedToUUID` always required (current assignee's if not reassigning) |
+| `add_comment_to_task` | Add a comment to a task by UUID; `commentedBy` is a display name |
+| `get_test_case_details` | Full current content of test cases (steps, parsed test data, referenced el/util IDs) |
+| `update_one_or_more_test_cases` | `PATCH /testcases/v1/update`, ≤5 parallel; computes element/util link diffs from steps; read-back verified |
+| `update_one_or_more_utils` | `PATCH /utils/v1/update`, ≤5 parallel; looks util up by unique key via `get-all-utils` |
+| `create_one_or_more_elements` | Batch element creation, ≤5 parallel, per-item results |
+| `get_util_or_element_dependencies` | Test cases/runs/suites depending on a util or element |
+
+## Test Case / Util Updates
+
+Swagger is the source of truth for field names. `UpdateTestCaseDto` uses **`elements`** and
+**`utils`** for the full link lists (the web UI sends `elementIds`/`utilIds` — a frontend
+bug, not to be copied); `UpdateUtilDto` uses `elementIds`. `GET /testcases/v1/get/{id}`
+returns no link lists, so the "before" state is parsed from the stored steps.
+Element/util fields are only sent when steps actually change. Test data is replaced
+wholesale on the backend, so the tool always sends the merged complete set. Write
+batches (updates, element creation) are capped at 5 concurrent requests
+(`MAX_PARALLEL_WRITES` in `server/tools.py`).
 
 ## Performance Run Profile
 

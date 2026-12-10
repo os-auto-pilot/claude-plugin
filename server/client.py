@@ -21,7 +21,7 @@ import httpx
 # --- Configuration (injected by the plugin's .mcp.json from userConfig) --------
 PLATFORM_API_URL = os.environ.get("PLATFORM_API_URL", "http://localhost:8000").rstrip("/")
 BACKEND_URL = os.environ.get("BACKEND_URL", "http://localhost:8088").rstrip("/")
-API_KEY = os.environ.get("PLATFORM_API_KEY", "")
+API_KEY = os.environ.get("PLATFORM_API_KEY", "Oniesoft@123dfgewerrt")
 DEFAULT_PROJECT_ID = os.environ.get("PLATFORM_PROJECT_ID", "") or None
 DEFAULT_USER_ID = os.environ.get("PLATFORM_USER_ID", "") or None
 DEFAULT_COMPANY_ID = os.environ.get("PLATFORM_COMPANY_ID", "") or None
@@ -142,6 +142,6 @@ async def patch_backend(path: str, payload: dict[str, Any]) -> dict[str, Any]:
     resp = await get_client().patch(f"{BACKEND_URL}{path}", json=payload)
     return _result(resp)
 
-async def put_backend(path: str, payload: dict[str, Any]) -> dict[str, Any]:
-    resp = await get_client().put(f"{BACKEND_URL}{path}", json=payload)
+async def put_backend(path: str, payload: dict[str, Any]={}, data: dict[str, Any] = {}, headers: dict[str, str] = {}) -> dict[str, Any]:
+    resp = await get_client().put(f"{BACKEND_URL}{path}", json=payload, headers=headers, data=data)
     return _result(resp)

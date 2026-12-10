@@ -182,6 +182,14 @@ Provide 1–3 concrete, actionable recommendations. For example:
 - "The API returned 401 on step 3 — verify the login util is running before this step and that test credentials are valid."
 - "The element `el:error_banner` was not found — the validation message may have a different `data-testid` in the current build."
 
+**Offer a fix:** if the verdict is **Test case defect** (or a frontend failure caused by a
+changed locator), ask:
+
+> Do you want me to update this test case and re-run it?
+
+Yes → follow `skills/update-test-case/SKILL.md` (it ends by offering the re-run).
+For a real **Frontend / Backend defect**, offer defect creation instead — don't edit the test.
+
 ---
 
 ## Error handling
