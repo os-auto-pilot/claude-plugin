@@ -162,7 +162,7 @@ Also call `fetch_util_details` for the relevant module/feature to discover any o
 
 Before any extraction, call `get_autopilot_steps` with the relevant `test_mode` (`web`, `api`, or `mobile`). For full-stack **web+API** projects call it twice — once for `web` and once for `api`. For native mobile call it once with `mobile` — do not also load `web` step templates for a mobile file.
 
-Use the returned `step` templates as the **only valid autopilot syntax** when writing steps in Step 3. Do not invent steps outside this list.
+Use the returned `step` templates as the **only valid autopilot syntax** when writing steps in Step 3. Do not invent steps outside this list. For any random/unique data (names, emails, pattern-based values, dates) use only the common create-… steps in that list — never `execute javascript` (see "Random / dynamic data generation" in Step 3).
 
 ## Step 2d — Parallel Extraction
 
@@ -683,6 +683,23 @@ call get "/api/users/{userId}/orders/{orderId}"
 call get "/api/users/$$created_user_id"
 call get "/api/users/123"
 ```
+
+**Random / dynamic data generation — CRITICAL (applies to every test mode, especially mobile):**
+
+Generate random or time-based data **only** with the platform's built-in common steps returned by `get_autopilot_steps` (the same five come back for every `test_mode`). Never use `execute javascript` / `execute javascript and store result` (or any inline script) to produce names, emails, dates, or other random values — mobile has no JavaScript steps at all, and web/API must not use them for this either.
+
+| Need | Step (store the result under a plain name, read it back with `$$name`) |
+|---|---|
+| Random name | `create a random name and store in "variable"` |
+| Random email | `create a random email and store in "variable"` |
+| Value matching a pattern (phone, ID, password, code…) | `create data using regex "RegExp" and store it in "variable"` |
+| Current date/timestamp | `create current date in format "date_format" and store it in "variable"` |
+| Past date | `create a date in format "date_format" 5 days ago from current date and store it in "variable"` (change `5` to the needed number of days) |
+
+Rules:
+- Copy the exact phrasing from the `get_autopilot_steps` response; only substitute the quoted placeholders (and the day count).
+- Need something none of these cover (e.g. a future date, a random number)? Use `create data using regex` for it, or fall back to a fixed literal / `<placeholder>` test data — never a JavaScript step.
+- Use the stored value afterwards with the `$$` prefix, e.g. `enter "$$user_email" in "el:email_textbox"`.
 
 **Variable store/access rule — CRITICAL (applies to web, mobile, and API):**
 

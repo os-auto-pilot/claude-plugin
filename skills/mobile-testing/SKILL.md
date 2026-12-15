@@ -16,6 +16,7 @@ Prefer the three-phase path (`analyze-requirements` → element-discoverer →
 `push-to-autopilot`) with `test_mode="mobile"`. Do **not** follow web authoring
 rules (Playwright recordings, Playwright MCP, `locator_spec` JSON).
 
+- Mobile has no JavaScript steps. Generate random/dynamic data only with the built-in `create a random name/email`, `create data using regex`, `create current date`, `create a date … days ago` steps — never `execute javascript`.
 - Ask for an Appium/Selenium recording or native mobile codebase before inventing locators.
 - If the user only has a requirements doc: still author steps with `el:` names, but persist
   every element's `css_selector` and `xpath` as the literal string **`selector`**.

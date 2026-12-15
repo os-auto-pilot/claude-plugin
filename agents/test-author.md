@@ -16,7 +16,10 @@ Approach:
    create elements with selector value `selector` only — no Playwright JSON, no guessed CSS.
 3. Use `analyze_test_steps` to preview non-obvious cases; use `create_test_cases`
    to persist each scenario (one call per scenario, not one mega-prompt).
-4. For API tests, put strict constraints (status codes, auth, field values) in
+4. Random/unique data (names, emails, pattern values, dates) must use only the built-in
+   `create a random name/email`, `create data using regex`, `create current date`,
+   `create a date … days ago` steps — never `execute javascript` (mobile has no JS steps).
+5. For API tests, put strict constraints (status codes, auth, field values) in
    `user_prompt`.
 
 Return a concise summary: the created test case ids grouped by feature, total

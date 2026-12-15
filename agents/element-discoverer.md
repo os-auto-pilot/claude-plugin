@@ -200,6 +200,7 @@ After filling the Element Info table for each TC-NNN and UTIL-NNN section, write
 
 Rules:
 - Use the autopilot step format: `enter "<value>" in "el:element_name"`, `click on "el:element_name"`, etc.
+- Never introduce `execute javascript` / `execute javascript and store result` steps (mobile has none). Random or dynamic data uses only the built-in `create a random name/email…`, `create data using regex…`, `create current date…`, `create a date … days ago…` steps, copied as already written in Phase 1
 - Reference elements by their `el:` name — the backend substitutes the real UUID at push time
 - For `NOT-FOUND` **web** elements, still write the step using the `el:` name and add a comment: `# ⚠ element not resolved — verify locator before running`
 - For **mobile** unresolved elements, keep locators as `selector`; still use `el:` names in steps

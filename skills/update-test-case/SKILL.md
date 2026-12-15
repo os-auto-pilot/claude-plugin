@@ -22,6 +22,8 @@ after a requirement change (Mode B). Both modes share Steps 4–9.
 > `/analyze-requirements`). Copy step patterns from the existing test cases and utils you
 > loaded. If a change needs a step type none of them use, author that scenario through
 > `/analyze-requirements` instead (Mode B, "new scenario").
+>
+> **Random data:** never add or keep `execute javascript` steps to generate random/dynamic data — replace them with the built-in `create a random name/email`, `create data using regex`, `create current date`, or `create a date … days ago` steps (mobile has no JavaScript steps).
 
 ---
 
