@@ -14,8 +14,8 @@ description: >-
 
 # Manage Defect, Task, or Todo
 
-One flow for **view**, **create**, **update**, and **comment** on **defects**
-(`/api/issues`), **tasks** (`/api/tasks`), and **todos** (`/api/todos`).
+One flow for **view**, **create**, **update**, and **comment** on **defects**,
+**tasks**, and **todos**.
 
 | | Defect | Task | Todo |
 |---|---|---|---|
@@ -27,6 +27,18 @@ One flow for **view**, **create**, **update**, and **comment** on **defects**
 | Comment | `add_comment_to_defect` | `add_comment_to_task` | `add_comment_to_todo` |
 | Full description | `get_defect_description_or_steps` | in the search result | in the search result |
 | Module / feature | required | asked for | none |
+
+## Tool boundary and out of scope
+
+- Use **only** the MCP tools listed above. Never call the Oniesoft REST API directly (curl,
+  Bash, Python, fetch, …) and never read `.env`/credentials/config to build a request.
+- **Epics, stories, and sprints are not supported yet** — no tool exists to create, update,
+  or comment on them. Reply: "Epics, stories, and sprints aren't supported by this plugin
+  yet — please use the Oniesoft web app." Do not attempt a workaround.
+- `sprint` / `story` on a defect or task are plain link fields; setting them does not create
+  or edit the sprint or story itself.
+- Any other operation with no tool (or a field the update tool doesn't accept): say it isn't
+  supported yet and point to the web app.
 
 ## Ground rules
 

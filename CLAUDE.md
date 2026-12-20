@@ -74,6 +74,14 @@ item, confirm). Whenever an existing defect, task, or todo is discussed, updated
 commented on, also read its comments (`get_comments_for_defect` / `_task` / `_todo`) —
 they often hold the real latest state.
 
+## No Direct API Calls
+
+Use only the MCP tools this plugin exposes. Never call the Oniesoft backend or Platform API
+directly (curl, Bash, Python, fetch) and never read `.env`/credentials to do so — in the main
+conversation or any subagent. If no tool exists for a request (e.g. creating or updating
+epics, stories, or sprints), say it isn't supported yet and point the user to the Oniesoft
+web app.
+
 ## Agent Delegation Rules
 
 When the user asks to analyze an Oniesoft test run (why it failed, compare runs, interpret a stack trace), always delegate to the `auto-pilot:failure-analyst` subagent via the Agent tool instead of calling MCP tools inline in the main conversation.
