@@ -1,6 +1,6 @@
 ---
 name: run-tests
-description: Run a single test case by its name or unique key, wait for completion, and present a structured pass/fail report. Handles Web, API, Mobile and Performance test cases — Performance runs additionally collect a load profile (virtual users, ramp pattern, duration, capped at 3 minutes). Use when the user asks to run, execute, load-test or test a specific test case. Only one test case can run at a time — the backend enforces this.
+description: Run a single test case by its name or unique key, wait for completion, and present a structured pass/fail report. Handles Web, API, Mobile and Performance test cases — Mobile runs also need the app and the device — Performance runs additionally collect a load profile (virtual users, ramp pattern, duration, capped at 3 minutes). Use when the user asks to run, execute, load-test or test a specific test case. Only one test case can run at a time — the backend enforces this.
 ---
 
 # Run Test Case
@@ -40,11 +40,11 @@ You need:
 |-----------|--------------|
 | `envId` | Call `get_environments_assigned_to_user`. List all returned environments by name and ask the user to choose one — always ask, even if only one exists. |
 | `browserType` | Default `Chrome`. Ask only if the user has specified a different browser. |
-| `userId` | Use the plugin default (`PLATFORM_USER_ID`). |
-| `platform` | Default `server,server` (runs on cloud). Ask only if the user requests local execution. |
+| `userId` | Read `userId` from `config.json` in the project folder. If it is missing, ask the user. |
+| `platform` | Default `server,server` (runs on cloud). Ask only if the user requests local execution. For `Mobile`, see Step 2b. |
 
-**If `testMode` is `Performance`, also do Step 2a.** For `Web`, `API`, and `Mobile`, skip
-straight to Step 3 — the load-profile fields do not apply and must not be sent.
+**If `testMode` is `Performance`, also do Step 2a. If it is `Mobile`, also do Step 2b.** For
+`Web` and `API`, skip straight to Step 3. Load-profile fields are only for `Performance`; `apkId` is only for `Mobile`.
 
 ---
 
@@ -99,6 +99,44 @@ catching it here means the user gets a clear answer instead of a tool error.
 
 ---
 
+## Step 2b — App and device (Mobile test cases only)
+
+Call both lookups together, then ask for the app, device and environment in **one** question:
+
+1. **App:** `get_mobile_apps` → its `id` is `apkId`.
+2. **Device:** `get_mobile_devices_assigned_to_user` → its `platform` value, unchanged, is
+   `platform`. Never use `server,server` for a mobile test.
+
+- One app or device → suggest it and ask for a quick OK. Several → the user chooses; don't guess.
+- The app and device must match: an Android app needs an Android device, an iOS app an iPhone
+  or iPad. The device name usually tells you; if not, ask.
+- Say that `sauce-labs` and `browser-stack` devices run on the company's account and may use
+  paid minutes.
+- `bookToUse: true` → mention that the platform marks the device "Book to Use", and ask
+  whether they have it booked.
+- **No apps** → the user must upload one in the Oniesoft web app. Stop.
+- **The user wants a phone, emulator or simulator on this computer, or no device is listed** →
+  do "Run on this computer" below. The list above shows this computer only once its tunnel
+  client is running.
+
+### Run on this computer
+
+1. Call `check_local_mobile_setup` with the `apkId`. Show the devices for the app's operating
+   system with name, OS version and state, and let the user choose. If there are none, pass on
+   `notes` and stop.
+2. Call `start_local_mobile_setup` with the device's `id` and the `apkId`, and with **no**
+   `confirmedDownloads`.
+   - `needs_confirmation` → list what would be downloaded and ask. Call again with only the
+     items the user agreed to. **Never confirm a download yourself.** If they decline, stop.
+   - `starting` → call it again; emulators can take a few minutes.
+   - `needs_app` → ask for the app file, then call again with `appPath`.
+   - `failed` → pass on `message`. Don't work around it with shell commands.
+   - `ready` → pass on any `warnings` and use the returned `platform` in Step 3.
+3. After the results, ask whether to stop the device, Appium and tunnel client. If yes, call
+   `stop_local_mobile_setup`. Leave them running if more tests will follow.
+
+---
+
 ## Step 3 — Start execution
 
 Call `run_test_case` with the resolved UUID and parameters — plus the load profile from Step 2a
@@ -115,7 +153,14 @@ if, and only if, this is a `Performance` test case and the user changed somethin
 
 Call `wait_for_test_execution_completion` with the test case UUID.
 
-This tool polls until status is `Pass`, `Fail`, or `Abort` (timeout: ~5 minutes).
+One call waits up to about 3.5 minutes, then returns one of:
+
+- `Pass`, `Fail`, `Skip` or `Aborted` → finished. Go to Step 5.
+- `In Progress` → still running, which is normal for long tests. Call the tool again. **Never
+  call `run_test_case` again.** After about 20 minutes in total, tell the user it is still
+  running and ask whether to keep waiting.
+
+If `message` is set, include it in the report: it explains a result that has no trace.
 
 ---
 
@@ -128,8 +173,8 @@ Always present results in this exact format, regardless of pass or fail:
 ### Test Execution Report
 
 **Test Case:** `<name>`
-**Status:** ✅ Pass / ❌ Fail / ⚠️ Abort
-**Executed At:** `<executeTime>`
+**Status:** ✅ Pass / ❌ Fail / ⏭️ Skip / ⚠️ Aborted
+**Duration:** `<executeTime>`
 
 For a **Performance** run, add one line under the header recording the profile the run actually
 used, so the numbers below are interpretable:
@@ -154,7 +199,10 @@ If the trace format does not split cleanly into a table, present it as a formatt
 
 ---
 
-## Step 6 — Failure analysis (only if status is Fail or Abort)
+## Step 6 — Failure analysis (only if status is Fail)
+
+For `Aborted`, say that someone or something stopped the run, and offer to run it again. Don't
+analyze it as a product failure or offer a defect.
 
 When one or more steps failed, provide a structured failure analysis immediately after the table.
 
@@ -165,11 +213,20 @@ When one or more steps failed, provide a structured failure analysis immediately
 **Root Cause:**
 Analyze the error message from the trace and provide a specific explanation. Do not use generic language like "the element was not found" — explain *why* it wasn't found based on the trace (wrong selector, page not loaded, auth redirect, etc.).
 
+State only a cause the trace shows. Otherwise call it a possible cause and say what would
+confirm it. A re-run that passes proves the failure was intermittent, not why it happened.
+
+**Mobile, element not found:** the trace can't tell a wrong locator from an app that closed.
+Android can close an app mid-test, for example while the Play Store updates WebView on a
+freshly started emulator. So before you blame the locator or the waits, or suggest changing the
+test, ask whether it passed before with the same steps and offer one re-run. If it fails again
+at the same step, look at the locator.
+
 **Frontend vs Backend Classification:**
 
 | Signal in trace | Classification |
 |----------------|----------------|
-| Element not found, selector mismatch, unexpected redirect, page layout issue | **Frontend defect** |
+| Element not found (mobile: after the check above), selector mismatch, unexpected redirect, page layout issue | **Frontend defect** |
 | HTTP 4xx/5xx from API call, unexpected API response, assertion on API return value | **Backend defect** |
 | Network timeout, environment unreachable | **Infrastructure / environment issue** |
 | Step order issue, wrong test data, assertion on wrong value | **Test case defect** |
@@ -197,10 +254,12 @@ For a real **Frontend / Backend defect**, offer defect creation instead — don'
 | Error | Action |
 |-------|--------|
 | `run_test_case` returns error | Surface verbatim. Do NOT call wait. Stop. |
-| `wait_for_test_execution_completion` times out (>5 min) | Tell the user execution timed out. Suggest checking the platform dashboard directly. |
+| `wait_for_test_execution_completion` returns `In Progress` | Not an error. Call it again (Step 4); don't restart the test. |
 | UUID resolution finds no match | Tell the user, list any partial matches, stop. |
 | Multiple test cases match the name | Show the list and ask the user to confirm. |
 | Duration over 3 minutes | Don't run. Point the user to https://www.osautopilot.com (see Step 2a). |
 | Validation error naming the portal | You passed an over-limit duration — Step 2a should have caught it. Relay the limit and the portal link; don't retry with a clamped value unless the user asks. |
 | `virtualUsers` out of range (1–50000) | Report the accepted range and ask for a value within it. |
+| "This is a Mobile test case, so nothing was started" | Do Step 2b for whatever it says is missing, then run again. |
+| Tunnel or Appium server is not running | Only for the `local` device. Do "Run on this computer" in Step 2b, then retry. |
 | Load-profile fields rejected on a non-Performance case | You sent a load profile for a `Web`/`API`/`Mobile` case. Re-run without those fields. |

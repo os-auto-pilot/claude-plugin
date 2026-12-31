@@ -11,6 +11,7 @@ import asyncio
 from enum import unique
 import json
 import os
+import time
 from typing import Any, List, Literal, Optional, Union
 import uuid
 
@@ -18,9 +19,27 @@ from mcp.server.fastmcp import FastMCP
 
 from server.request_response_model import *
 
-from . import client, step_diff
+from . import client, local_mobile, step_diff
 
-mcp = FastMCP("auto-pilot plugin")
+# Claude Code does not load a plugin's CLAUDE.md for users, so the rules that apply in
+# every conversation live here: MCP clients pass these instructions to the model. Keep them
+# under 2,048 characters (Claude Code cuts the rest) and keep workflow detail in the skills.
+SERVER_INSTRUCTIONS = """\
+Rules for the Oniesoft Auto-Pilot tools:
+
+- IDs: read companyId, projectId and userId from `config.json` in the user's project folder and pass them explicitly. If one is missing, ask the user. Never invent or zero-fill an ID, and never search credential or settings files for it.
+- Access: use only these MCP tools. Never call the Oniesoft APIs directly and never read or ask for the API key. If no tool covers a request (e.g. epics, stories, sprints), say it isn't supported yet and point to the Oniesoft web app.
+- Names: created_by, userName, uploaded_by and other author fields take a display name: `empName` from get_user_details_by_id_or_email_or_unique_key. Never an email or UUID; the backend can drop the whole batch without saying why.
+- Running a test case, or explaining why a single one failed: load the run-tests skill first and follow it, also for mobile.
+- Mobile "element not found": the app may have closed mid-test, which the trace doesn't show. Ask if the test passed before and offer one re-run before blaming the locator, the waits or the setup, or suggesting test changes.
+- Test-run analysis (why it failed, comparing runs, stack traces): delegate to the auto-pilot:failure-analyst subagent.
+- Defects, tasks and todos: delegate to the auto-pilot:defect-creator subagent, or follow the manage-defect-or-task skill through its confirmation step before any create, update or comment. When discussing an existing item, read its comments too.
+- Updating test cases or utils: follow the update-test-case skill through its diff and confirmation. Never edit a test to hide a real product defect. List a util's dependents before changing it.
+- get_autopilot_steps: only as part of the analyze-requirements skill.
+- Utils: check fetch_util_details for one to reuse before creating. Save utils before the test cases that use them, reference them by UUID, and never call a util from another util.
+"""
+
+mcp = FastMCP("auto-pilot plugin", instructions=SERVER_INSTRUCTIONS)
 
 
 _MISSING_ID_HELP = (
@@ -68,46 +87,6 @@ async def _gather_limited(items, worker) -> list[Any]:
 
 
 # --------------------------------------------------------------- generation ----
-# @mcp.tool()
-# async def create_test_cases(
-#     user_input: str,
-#     module: str,
-#     feature: str,
-#     test_mode: str = "web",
-#     project_id: str | None = None,
-#     user_prompt: str = "",
-#     browser_type: str = "Chrome",
-#     platform: str = "",
-#     env_id: str = "",
-#     apk_id: str = "",
-#     severity: str = "Minor",
-# ) -> dict[str, Any]:
-#     """Generate and persist test cases from a natural-language description.
-
-#     test_mode is one of: "web" (UI), "api" (HTTP/REST), or "mobile" (native
-#     Android/iOS). The backend routes web/mobile through the UI pipeline and api
-#     through the API pipeline, then stores the resulting test cases in the project.
-
-#     Returns the created test case ids and counts.
-#     """
-#     payload = {
-#         "user_input": user_input,
-#         "module": module,
-#         "feature": feature,
-#         "testMode": test_mode,
-#         "projectId": _project(project_id),
-#         "createdBy": _user(None) or "claude-code",
-#         "userId": _user(None) or "",
-#         "user_prompt": user_prompt,
-#         "browserType": browser_type,
-#         "platform": platform,
-#         "envId": env_id,
-#         "apkId": apk_id,
-#         "severity": severity,
-#     }
-#     return await client.post_platform("/api/test-cases/create", payload)
-
-
 @mcp.tool()
 async def get_autopilot_steps(test_mode: str) -> list[dict]:
     """Return the complete list of supported autopilot step templates for a given test mode.
@@ -137,7 +116,7 @@ async def save_claude_test_cases(
 ) -> dict[str, Any]:
     """Persist test cases that Claude authored in Phase 1/2 — NO LLM re-analysis.
 
-    Use this (not create_test_cases) after /analyze-requirements + element-discoverer
+    Use this after /analyze-requirements + element-discoverer
     have produced fully structured test cases. The backend only creates elements with
     real selectors and validates step syntax; it does NOT re-interpret the content.
 
@@ -178,61 +157,6 @@ async def create_test_case_from_defect(
         "token": "",
     }
     return await client.post_platform("/api/test-cases/create-from-defect", payload)
-
-
-# ---------------------------------------------------------------- execution ----
-# @mcp.tool()
-# async def run_tests(
-#     test_case_id: str | None = None,
-#     test_run_id: str | None = None,
-#     project_id: uuid.UUID | None = None,
-#     user_id: uuid.UUID | None = None,
-#     browser_type: str = "chrome",
-#     platform: str = "",
-#     env_id: str = "-",
-#     apk_id: str = "",
-#     parallel: bool = False,
-# ) -> dict[str, Any]:
-#     """Execute a test case or a whole test run on the Oniesoft execution engine.
-
-#     DIFFERENTIATORS (beyond Playwright-only tools):
-#       * Native MOBILE: set platform="local,<tunnel-id>" and apk_id=<app id> to run
-#         real Android/iOS app tests via Appium.
-#       * Self-healing SEMANTIC locators: web & mobile steps locate elements by
-#         meaning (fine-tuned sentence-transformers), so tests survive selector
-#         churn without maintenance.
-
-#     Provide either test_case_id (single case) or test_run_id (a saved run).
-#     Returns an execution id; poll get_run_status with it.
-#     """
-#     payload: dict[str, Any] = {
-#         "projectId": _project(project_id),
-#         "userId": _user(user_id) or "",
-#         "browserType": browser_type,
-#         "platform": platform,
-#         "envId": env_id,
-#         "apkId": apk_id,
-#         "parallel": parallel,
-#     }
-#     if test_case_id:
-#         payload["testCaseId"] = test_case_id
-#     if test_run_id:
-#         payload["testRunId"] = test_run_id
-#     if not test_case_id and not test_run_id:
-#         raise ValueError("Provide either test_case_id or test_run_id.")
-#     return await client.post_execution("/run-tests", payload)
-
-
-# @mcp.tool()
-# async def get_run_status(execution_id: str) -> dict[str, Any]:
-#     """Check whether an execution started by run_tests is still running."""
-#     return await client.get_execution(f"/status/{execution_id}")
-
-
-# @mcp.tool()
-# async def stop_tests(execution_id: str) -> dict[str, Any]:
-#     """Stop an in-progress execution started by run_tests."""
-#     return await client.post_execution(f"/stop-tests/{execution_id}", {})
 
 
 # ----------------------------------------------------------------- analysis ----
@@ -1244,10 +1168,167 @@ async def get_test_cases_uuid_by_unique_keys(
     )
 
 
+@mcp.tool("get_mobile_apps")
+async def get_mobile_apps(input: GetMobileAppsInput) -> list[MobileAppOutput]:
+    """
+    List the Android (.apk) and iOS apps uploaded to a project, newest first. Use it to choose
+    the `apkId` for running a Mobile test case.
+    """
+    resp = await client.get_backend(
+        f"/apk-files/v1/apk-files/{_project(input.projectId)}"
+    )
+    if resp["status_code"] != 200:
+        raise Exception(f"Failed to list mobile apps: {resp['data']}")
+    apps = sorted(
+        resp["data"] or [], key=lambda a: str(a.get("createdAt") or ""), reverse=True
+    )
+    return [
+        MobileAppOutput(
+            id=a["id"],
+            uniqueKey=a.get("uniqueKey"),
+            fileName=a.get("fileName"),
+            fileOriginalName=a.get("fileOriginalName"),
+            # Same rule as the execution agent: "apk" is Android, anything else iOS.
+            os="Android" if a.get("extension") == "apk" else "iOS",
+            uploadBy=a.get("uploadBy"),
+            createdAt=str(a["createdAt"]) if a.get("createdAt") else None,
+        )
+        for a in apps
+    ]
+
+
+@mcp.tool("get_mobile_devices_assigned_to_user")
+async def get_mobile_devices_assigned_to_user(
+    input: GetMobileDevicesInput,
+) -> list[MobileDeviceOutput]:
+    """
+    List where a user can run Mobile test cases: the Sauce Labs and BrowserStack devices
+    assigned to them, plus the phone or emulator connected to this computer when the
+    Oniesoft tunnel client is running here.
+    """
+    resp, local = await asyncio.gather(
+        client.get_backend(
+            f"/integration/v1/get-env-users/{input.userID}/{_project(input.projectId)}"
+        ),
+        client.get_local_agent(),
+    )
+    if resp["status_code"] != 200:
+        # No response body here: it could contain device cloud credentials.
+        raise Exception(f"Failed to list mobile devices: HTTP {resp['status_code']}")
+
+    devices = []
+    # Older tunnel clients don't report tunnelConnected; only an explicit False rules it out.
+    if local and local.get("id") and local.get("tunnelConnected") is not False:
+        devices.append(
+            MobileDeviceOutput(
+                platform=f"local,{local['id']}",
+                type="local",
+                deviceName="Phone or emulator connected to this computer",
+            )
+        )
+    for d in resp["data"] or []:
+        # The same list holds BrowserStack browsers for web tests.
+        if d.get("testMode") == "Web" or not d.get("integrationType"):
+            continue
+        devices.append(
+            MobileDeviceOutput(
+                platform=f"{d['integrationType']},{d['id']}",
+                type=d["integrationType"],
+                deviceName=d.get("deviceName") or "Unnamed device",
+                platformVersion=d.get("platformVersion"),
+                bookToUse=bool(d.get("enableBook")),
+            )
+        )
+    return devices
+
+
+async def _local_app(apk_id: uuid.UUID) -> dict[str, Any]:
+    resp = await client.get_backend(f"/apk-files/v1/get-apk-file/{apk_id}")
+    if resp["status_code"] != 200:
+        raise Exception(f"Failed to read the app details: {resp['data']}")
+    app = _unwrap(resp["data"])
+    return {
+        "os": "Android" if app.get("extension") == "apk" else "iOS",
+        "packageName": app.get("packageName"),
+        "bundleId": app.get("bundleId"),
+    }
+
+
+# One setup at a time: two would both start Appium or the emulator.
+_local_setup_lock = asyncio.Lock()
+
+
+@mcp.tool("check_local_mobile_setup")
+async def check_local_mobile_setup(input: CheckLocalMobileSetupInput) -> dict[str, Any]:
+    """
+    See whether this computer can run Mobile test cases locally. Changes nothing.
+
+    Lists the Android phones and emulators, and on a Mac the iPhones and iOS simulators, with
+    their state; and whether Appium, its drivers and the Oniesoft tunnel client are installed
+    and running. `downloadsNeeded` says what would have to be downloaded per device type.
+    """
+    app = await _local_app(input.apkId) if input.apkId else None
+    return await asyncio.to_thread(local_mobile.check, app)
+
+
+@mcp.tool("start_local_mobile_setup")
+async def start_local_mobile_setup(input: StartLocalMobileSetupInput) -> dict[str, Any]:
+    """
+    Get this computer ready for a local mobile run: start the chosen device, check the app is
+    on it, then start Appium and the tunnel client. Safe to call again; it continues where it
+    stopped.
+
+    Returns `status`:
+      * needs_confirmation: nothing was changed. Ask the user about each of `downloads`.
+      * starting: the device needs more time. Call again.
+      * needs_app: the app isn't on the device. Ask the user for the app file.
+      * ready: pass `platform` to run_test_case.
+      * failed: `message` says what to fix.
+    """
+    app = await _local_app(input.apkId)
+    async with _local_setup_lock:
+        return await asyncio.to_thread(
+            local_mobile.start,
+            input.deviceId, app, input.appPath, input.tunnelClientPath,
+            list(input.confirmedDownloads),
+        )
+
+
+@mcp.tool("stop_local_mobile_setup")
+async def stop_local_mobile_setup() -> str:
+    """
+    Stop the device, Appium and tunnel client that start_local_mobile_setup started. Anything
+    the user started themselves is left running.
+    """
+    async with _local_setup_lock:
+        stopped = await asyncio.to_thread(local_mobile.stop)
+    return f"Stopped: {', '.join(stopped)}." if stopped else "Nothing started by this plugin is running."
+
+
+async def _check_mobile_run(input: RunTestCaseInput) -> None:
+    """Refuse a Mobile run that has no app or no device: it could only fail later."""
+    case = await client.get_backend(f"/testcases/v1/get/{input.testCaseId}")
+    if case["status_code"] != 200 or not isinstance(case["data"], dict):
+        return  # the run request itself will report what is wrong
+    if str(_unwrap(case["data"]).get("testMode") or "").lower() != "mobile":
+        return
+    missing = []
+    if not input.apkId:
+        missing.append("the app (`apkId`, from get_mobile_apps)")
+    if (input.platform or "").split(",")[0].lower() in ("", "-", "server"):
+        missing.append("the device (`platform`, from get_mobile_devices_assigned_to_user)")
+    if missing:
+        raise ValueError(
+            f"This is a Mobile test case, so nothing was started. Missing: "
+            f"{' and '.join(missing)}. Let the user choose, then run it again."
+        )
+
+
 @mcp.tool("run_test_case")
 async def run_test_case(input: RunTestCaseInput) -> str:
     """
-    Run or execute a test case by its ID.
+    Run or execute a test case by its ID. Mobile test cases also need `apkId` and a device in
+    `platform`.
 
     Args:
         input (RunTestCaseInput): Input containing details for running a test case. The id field in the input is used to identify the test case to be run.
@@ -1255,6 +1336,7 @@ async def run_test_case(input: RunTestCaseInput) -> str:
     Returns:
         str: A message indicating the successful execution of the test case.
     """
+    await _check_mobile_run(input)
     payload = {
         "testCaseId": str(input.testCaseId),
         "browserType": input.browserType,
@@ -1262,6 +1344,8 @@ async def run_test_case(input: RunTestCaseInput) -> str:
         "platform": input.platform,
         "userId": str(input.userId),
     }
+    if input.apkId:
+        payload["apkId"] = str(input.apkId)
     # Load profile for Performance test cases. Field names must match the backend's
     # TestCaseRunDto exactly — note virtualUser*s*; anything else is silently ignored
     # by Jackson and the run quietly falls back to defaults. Only send what was
@@ -1540,59 +1624,124 @@ async def update_element(input: ElementUpdateInput) -> str:
         raise Exception(f"Failed to update element: {resp['data']}")
 
 
+# One wait call returns well before MCP clients give up on a slow tool call; a test that
+# needs longer comes back as "In Progress" and the caller simply waits again.
+WAIT_POLL_SECONDS = 10
+WAIT_BUDGET_SECONDS = 210
+
+_RUNNING_STATUSES = {"in queue", "in progress"}
+# Worst first: a data-driven case stores one result per data row.
+_FinalStatus = Literal["Pass", "Fail", "Skip", "Aborted"]
+_RESULT_STATUSES: tuple[_FinalStatus, ...] = ("Fail", "Skip", "Pass")
+
+
+def _finished_outcome(
+    case_status: str, results: list[dict[str, Any]]
+) -> tuple[_FinalStatus, dict[str, Any], str] | None:
+    """Return (status, result row, message), or None while the case is still running.
+
+    The test case's own status says whether the execution is over; the result rows say
+    how it went. A stopped or crashed execution may never write a result row.
+    """
+    state = case_status.strip().lower()
+    if state in _RUNNING_STATUSES:
+        return None
+
+    match: tuple[_FinalStatus, dict[str, Any]] | None = next(
+        (
+            (wanted, r)
+            for wanted in _RESULT_STATUSES
+            for r in results
+            if str(r.get("status") or "").lower() == wanted.lower()
+        ),
+        None,
+    )
+    if state == "aborted":
+        return "Aborted", match[1] if match else {}, "The execution was stopped before it finished."
+    if match:
+        return match[0], match[1], ""
+    if state == "fail":
+        return (
+            "Fail",
+            {},
+            "The execution failed before any step result was recorded, so there is no "
+            "trace. This usually means a setup problem, not a failed check.",
+        )
+    if state == "completed":
+        raise RuntimeError(
+            "The execution finished but recorded no step results, so whether the test "
+            "passed is unknown. Tell the user to check it in the Oniesoft web app."
+        )
+    if state == "new":
+        # run_test_case only returns once the case is marked In Progress, so "New" means
+        # nothing was started and waiting would never end.
+        raise RuntimeError(
+            "This test case is not running: no execution has been started for it. Start "
+            "it with run_test_case first, and only wait if that succeeds."
+        )
+    return None
+
+
 @mcp.tool("wait_for_test_execution_completion")
 async def wait_for_test_execution_completion(
     input: WaitForCaseExecutionInput,
 ) -> TestCaseResultOutput:
     """
-    Wait for the completion of a test case execution by its ID. This tool will poll the backend until the test case execution completes.
+    Wait for a test case execution to finish and return its result.
 
-    IMPORTANT: DO NOT call this tool if the test case execution is not yet started i.e. run_test_case tool does not return a result yet.
+    Waits up to about 3.5 minutes per call. If the status comes back as "In Progress", the
+    test is still running normally: call this tool again. Do NOT start the test again.
+
+    IMPORTANT: only call this after run_test_case has returned successfully.
 
     Args:
         input (WaitForCaseExecutionInput): Input containing details for waiting for execution of a test case.
 
     Returns:
-        TestCaseResultOutput: The result of the test case execution.
-
+        TestCaseResultOutput: status is Pass, Fail, Skip or Aborted when finished, or
+        In Progress when it is still running.
     """
-    temp = 0
+    deadline = time.monotonic() + WAIT_BUDGET_SECONDS
     while True:
+        # Read the case before its results: once the case is finished, every result row
+        # is already stored, so the results read next are complete.
+        case = await client.get_backend(f"/testcases/v1/get/{input.testCaseId}")
+        if case["status_code"] != 200:
+            raise Exception(f"Failed to retrieve test execution status: {case['data']}")
         resp = await client.get_backend(
             f"/testcases/v1/get-testcase-result/{input.testCaseId}",
         )
-        if resp["status_code"] == 200:
-            data = resp["data"]
-            if data:
-                status = data[-1].get("status")
-                if len(data) > 1 and status == "In Progress":
-                    status = data[0].get("status")
-                    logs = data[0].get("traceStack", "")
-                else:
-                    logs = data[-1].get("traceStack", "")
-                if status in ("Pass", "Fail", "Abort"):
-                    image_id = data[-1].get("image")
-                    # fetch image azure url when status is fail
-                    image_url = ""
-                    if status == 'Fail':
-                        resp = await client.get_backend(f"/chart/v1/download?key={image_id}")
-                        if resp['status_code'] == 200:
-                            image_url = resp['data']
-                    return TestCaseResultOutput(
-                        testCaseId=input.testCaseId,
-                        status=status,
-                        executeTime=data[-1].get("executeTime"),
-                        traceStack=logs,
-                        imageUrl=image_url
-                    )
-            await asyncio.sleep(10)  # wait for 10 seconds before polling again
-        else:
+        if resp["status_code"] != 200:
             raise Exception(f"Failed to retrieve test execution status: {resp['data']}")
-        temp += 1
-        if temp > 30:  # timeout after 5 minutes
-            raise Exception(
-                f"Timeout waiting for test case execution to complete for testCaseId: {input.testCaseId} and response is {resp['data']}"
+
+        outcome = _finished_outcome(
+            str(_unwrap(case["data"]).get("status") or ""), resp["data"] or []
+        )
+        if outcome:
+            status, row, message = outcome
+            image_url = ""
+            if status == "Fail" and row.get("image"):
+                image = await client.get_backend(
+                    "/chart/v1/download", params={"key": row["image"]}
+                )
+                if image["status_code"] == 200:
+                    image_url = str(image["data"] or "")
+            return TestCaseResultOutput(
+                testCaseId=input.testCaseId,
+                status=status,
+                executeTime=row.get("executeTime") or "",
+                traceStack=row.get("traceStack") or "",
+                imageUrl=image_url,
+                message=message,
             )
+
+        if time.monotonic() + WAIT_POLL_SECONDS > deadline:
+            return TestCaseResultOutput(
+                testCaseId=input.testCaseId,
+                status="In Progress",
+                message="Still running. Call wait_for_test_execution_completion again.",
+            )
+        await asyncio.sleep(WAIT_POLL_SECONDS)
 
 
 # ------------------------------------------------------ defects / tasks / todos ----

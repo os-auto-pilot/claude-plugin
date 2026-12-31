@@ -1,6 +1,6 @@
 ---
 name: mobile-testing
-description: Generate and run NATIVE mobile (Android/iOS) app tests on Oniesoft via Appium, with self-healing semantic element locators. Use when the user wants to test a real mobile app, an APK/IPA, or mentions Appium/native mobile testing.
+description: Author and run NATIVE mobile (Android/iOS) app tests on Oniesoft via Appium, with self-healing semantic element locators. Use when the user wants to test a real mobile app, an APK/IPA, or mentions Appium/native mobile testing.
 ---
 
 # Native mobile testing on Oniesoft
@@ -22,18 +22,20 @@ rules (Playwright recordings, Playwright MCP, `locator_spec` JSON).
   every element's `css_selector` and `xpath` as the literal string **`selector`**.
 - If a recording/codebase is provided: copy Appium/Selenium xpath (resource-id, content-desc,
   accessibility id) only — never `{"steps":[{"method":"get_by_role",...}]}`.
-- Quick path: `create_test_cases` with `test_mode="mobile"` and a flow description. Set
-  `apk_id` to the uploaded app's id when known.
+- For one or two simple flows, the `create-tests` skill is the quick path. When saving, set
+  `apk_id` to the uploaded app's id if known.
 
 ## Running mobile tests
 
-Call `run_tests` with:
-- `platform="local,<tunnel-id>"` — routes execution to a connected device via the
-  Appium tunnel. The `<tunnel-id>` identifies the device/tunnel session.
-- `apk_id="<app id>"` — the app under test.
-- `test_case_id` or `test_run_id` as usual.
+Follow the `run-tests` skill; its Step 2b chooses the app and the device. A mobile test can
+run on:
 
-Then poll `get_run_status` to completion like any other run.
+- a phone, emulator or iOS simulator on this computer. The plugin finds the devices and starts
+  the emulator or simulator, Appium and the Oniesoft tunnel client itself,
+- a Sauce Labs or BrowserStack device assigned to the user.
+
+This runs one test case at a time. Mobile **test runs** and their schedules are still set up in
+the Oniesoft web app. Once a test run has finished, analyze it with the `analyze-run` skill.
 
 ## Selling the value
 
@@ -44,7 +46,6 @@ device coverage.
 
 ## Troubleshooting
 
-- No device / tunnel: a run that can't reach the device fails fast — check the
-  `<tunnel-id>` and that the device/tunnel is connected.
-- A 401/403 from `run_tests` means the API key is missing/expired or lacks the
-  `run` scope.
+- No device / tunnel: a run that can't reach the device fails fast — check that the
+  phone is connected and that Appium and the tunnel client are running.
+- A 401/403 when saving means the API key is missing/expired or lacks the `generate` scope.

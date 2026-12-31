@@ -1,15 +1,16 @@
 # Known Issues — auto-pilot plugin
 
-Issues found while designing ai-backend's `/api/v2/test-cases/create`. Nothing here
-has been fixed yet. Add new entries at the bottom; when one is fixed, move it to
+Issues found while designing ai-backend's `/api/v2/test-cases/create`. Add new entries at the bottom; when one is fixed, move it to
 **Resolved** with the commit hash.
 
 | # | Area | Status |
 |---|------|--------|
 | 1 | `fetch_util_details` drops util steps | Resolved |
-| 2 | `create-tests` skill / `test-author` agent call tools that don't exist | Open |
+| 2 | `create-tests` skill / `test-author` agent call tools that don't exist | Resolved |
 | 3 | `CLAUDE.md` "Pending Backend Work" is out of date | Open |
 | 4 | `docs/backend-utils-create-from-claude.md` names the wrong save endpoint | Open |
+| 6 | Tunnel client can't be downloaded or connected by most users | Open |
+| 5 | Mobile test cases can't be run from the plugin | Resolved |
 
 ---
 
@@ -27,21 +28,6 @@ has been fixed yet. Add new entries at the bottom; when one is fixed, move it to
   is one string with `\r\n` line separators). Optionally also parse `testData`
   (a JSON string: `[{"data": {"<field>": {"value": ..., "type": ...}}}]`) so the
   override field names (`<field>_i<N>_<uuid>`) are visible.
-
-## 2. `create-tests` skill and `test-author` agent call tools that don't exist
-
-- **Where:** `skills/create-tests/SKILL.md`, `agents/test-author.md`,
-  `skills/mobile-testing/SKILL.md` (line ~24), `skills/push-to-autopilot/SKILL.md`
-  (description and line ~281).
-- **Problem:** they tell Claude to call `create_test_cases` and
-  `analyze_test_steps`. `create_test_cases` is commented out in `server/tools.py`
-  (around line 55), and `analyze_test_steps` is not defined at all.
-- **Impact:** any run that follows these instructions fails with an unknown-tool
-  error, or Claude improvises a different path.
-- **Fix:** either restore the tools, or rewrite these skills/agents to use the
-  Claude-authored path (`/analyze-requirements` → `save_claude_utils` →
-  `save_claude_test_cases`), and remove the `create_test_cases` mentions from
-  `push-to-autopilot`.
 
 ## 3. `CLAUDE.md` "Pending Backend Work" is out of date
 
@@ -65,9 +51,25 @@ has been fixed yet. Add new entries at the bottom; when one is fixed, move it to
 - **Fix:** update the spec to match the implementation, or mark the doc as
   historical.
 
+## 6. Tunnel client can't be downloaded or connected by most users
+
+- **Where:** `TUNNEL_REPO` in `server/local_mobile.py`; `DEFAULT_SERVER_URL` in the
+  tunnel-client repo.
+- **Problem:** the Bitbucket repo is private, so cloning fails without access to it. The
+  client's built-in server, `tunnel.osautopilot.com`, had no DNS entry on 2026-12-30.
+- **Impact:** users fall back to the ZIP from the web app, and must set `TUNNEL_SERVER_URL`.
+- **Fix:** make the client publicly downloadable (public repo or npm package) and publish the
+  DNS entry.
+
 ---
 
 ## Resolved
 
+- **#2 skills call tools that don't exist** — the skills and the agent now use the
+  Claude-authored path (`save_claude_test_cases`); `tests/test_plugin_docs.py` fails if a
+  skill, agent or the README names an unknown tool. (uncommitted)
+
 - **#1 `fetch_util_details` drops util steps** — `UtilOutput.utilTestCaseSteps` added
   on branch `feature/update-test-cases-and-utils` (needed by the `update-test-case` skill).
+- **#5 mobile test cases can't be run** — `run_test_case` takes `apkId`, with lookups for apps
+  and devices. (uncommitted)

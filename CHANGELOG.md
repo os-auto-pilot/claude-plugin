@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+- **No built-in API key.** The server used a shared default key when none was configured.
+  Now every tool call fails with setup instructions until the user sets their own
+  `PLATFORM_API_KEY`. **Anyone who was relying on the default must add a key.**
+- **Waiting for a test case works for long, stopped and crashed runs.** Each call waits up
+  to about 3.5 minutes, then returns `In Progress` instead of an error. Stopped runs are
+  reported as `Aborted`, and data-driven cases wait for every row and fail if any row failed.
+- **Skills and agents only name tools that exist.** `create-tests` and `test-author` now
+  author steps themselves.
+- **Mobile test cases can be run.** `get_mobile_apps` and `get_mobile_devices_assigned_to_user`
+  list the choices, and `run_test_case` takes `apkId`. Works with a phone or emulator connected
+  to this computer, Sauce Labs and BrowserStack. Device cloud credentials are never returned.
+- **Local mobile setup.** `check_local_mobile_setup`, `start_local_mobile_setup` and
+  `stop_local_mobile_setup` find local Android and iOS devices and start the device, Appium and
+  the tunnel client. Missing parts are downloaded only after the user agrees.
+- **Rules now reach users.** They were only in `CLAUDE.md`, which Claude Code doesn't load
+  for plugin users; they are now sent as MCP server instructions.
+- **More careful mobile failure advice.** Android can close an app mid-test, so Claude offers a
+  re-run before it blames the locator or suggests changing the test.
+
 ## 0.1.2
 
 - **MCP server starts from a persistent venv** — fixes the server never starting

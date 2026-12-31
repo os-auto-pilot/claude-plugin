@@ -73,7 +73,7 @@ Every field in the target endpoint's request schema (`swagger-spec.endpoints.jso
 ```
 ✅ CORRECT — user-specified fields stay fixed literals; only the untouched schema fields
 (name, selector, testMode) are CSV-driven:
-define load step "Create Element" {"method": "POST", "url": "https://api.example.com/elements/v1", "headers": {"x-api-key": "Oniesoft@123dfgewerrt", "Content-Type": "application/json"}, "body": {"projectId": "5639fd39-2b70-4b81-8439-70e58075d602", "feature": "1bddd576-9e2e-4421-b9ab-011f6fccd5fc", "module": "Suite Controller", "name": "{{data.elem_load1.name}}", "selector": "{{data.elem_load1.selector}}", "testMode": "{{data.elem_load1.testMode}}"}, "expected_status": 200}
+define load step "Create Element" {"method": "POST", "url": "https://api.example.com/elements/v1", "headers": {"x-api-key": "<api-key>", "Content-Type": "application/json"}, "body": {"projectId": "5639fd39-2b70-4b81-8439-70e58075d602", "feature": "1bddd576-9e2e-4421-b9ab-011f6fccd5fc", "module": "Suite Controller", "name": "{{data.elem_load1.name}}", "selector": "{{data.elem_load1.selector}}", "testMode": "{{data.elem_load1.testMode}}"}, "expected_status": 200}
 
 ❌ WRONG — putting a user-specified field into the CSV instead of keeping it a fixed literal:
 "projectId": "{{data.elem_load1.projectId}}"

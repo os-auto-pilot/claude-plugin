@@ -5,8 +5,9 @@ becomes the orchestration brain; the plugin's bundled MCP server exposes the
 platform's capabilities as tools:
 
 - **Generate** web, API, and **native mobile** test cases from plain language.
-- **Run** test cases / test runs — including native Android/iOS via Appium — with
-  **self-healing semantic locators** (things browser-only tools can't do).
+- **Run** web, API, performance and **native Android/iOS** test cases, with **self-healing
+  semantic locators**. Mobile tests run on a phone connected to your computer, Sauce Labs or
+  BrowserStack. Schedule test runs.
 - **Analyze** failures: top reasons, run comparison, stack-trace explanations.
 
 ## What's inside
@@ -14,8 +15,8 @@ platform's capabilities as tools:
 | Component | Purpose |
 |---|---|
 | `server/` | Bundled MCP server — a thin HTTP client over the platform (`:8000`) and execution engine (`:3232`). No business logic; the backends do the work. |
-| `skills/` | Workflow playbooks: `create-tests`, `run-tests`, `mobile-testing`, `analyze-run`, `manage-defect-or-task`. Claude invokes them automatically or via `/`. |
-| `agents/` | Subagents: `test-author`, `test-runner`, `failure-analyst`, `defect-creator`. |
+| `skills/` | Workflow playbooks: `analyze-requirements`, `push-to-autopilot`, `create-tests`, `update-test-case`, `run-tests`, `schedule-test-run`, `mobile-testing`, `performance-testing`, `create-datafile`, `analyze-run`, `manage-defect-or-task`. Claude invokes them automatically or via `/`. |
+| `agents/` | Subagents: `test-author`, `element-discoverer`, `failure-analyst`, `defect-creator`. |
 | `.mcp.json` | Registers the MCP server, started through `server/venv_launcher.py` (API key read from workspace `.env` at runtime). |
 | `hooks/hooks.json` | SessionStart: builds the server's persistent venv under `${CLAUDE_PLUGIN_DATA}/venvs/` and registers the server with Claude Desktop. |
 
@@ -58,22 +59,28 @@ means it lacks the scope for that action.
 ## Tools
 
 **Test Case Authoring**
-`create_test_cases`, `analyze_test_steps`, `save_claude_test_cases`, `create_test_case_from_defect`
+`get_autopilot_steps`, `fetch_util_details`, `save_claude_utils`, `save_claude_test_cases`,
+`create_test_case_from_defect`, `upload_datafile`
 
 **Test Case & Util Updates** (via the `update-test-case` skill)
 `get_test_case_details`, `update_one_or_more_test_cases`, `update_one_or_more_utils`,
 `get_util_or_element_dependencies`
 
 **Test Execution**
-`run_tests`, `run_test_case`, `get_run_status`, `stop_tests`, `wait_for_test_execution_completion`
+`run_test_case`, `wait_for_test_execution_completion`, `get_mobile_apps`,
+`get_mobile_devices_assigned_to_user`
+
+**Mobile runs on this computer**
+`check_local_mobile_setup`, `start_local_mobile_setup`, `stop_local_mobile_setup`. They need
+Android Studio (Android) or Xcode on a Mac (iOS), and Node.js 20.12+. Downloads always need the
+user's OK. Set `TUNNEL_SERVER_URL` in `.env` to use another tunnel server.
 
 **Test Run Management**
 `create_test_run`, `clone_test_run`, `schedule_test_run`, `get_test_runs_with_filters`,
-`add_or_remove_test_cases_from_test_run`, `get_test_cases_with_filters_in_a_project`,
-`get_test_cases_uuid_by_unique_keys`
+`add_or_remove_test_cases_from_test_run`, `get_test_cases_with_filters`
 
 **Failure Analysis**
-`fetch_test_run_results`, `fetch_test_run_failure_details`, `fetch_element_details`,
+`fetch_test_run_results`, `fetch_test_run_failure_details`, `fetch_element_details_by_id`,
 `get_history_of_given_item_by_uuid`
 
 **Defects, Tasks & Todos**
@@ -88,7 +95,7 @@ means it lacks the scope for that action.
 `get_module_id_by_name_or_unique_key`, `create_feature`, `get_feature_id_by_name_or_unique_key`
 
 **Elements**
-`create_one_or_more_elements`, `update_element`, `get_element_id_by_name_or_unique_key`
+`create_one_or_more_elements`, `update_element`, `get_element_details_by_name_or_unique_key`
 
 **Users & Environments**
 `get_user_details_by_id_or_email_or_unique_key`, `get_environments_assigned_to_user`,

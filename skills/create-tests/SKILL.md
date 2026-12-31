@@ -1,45 +1,50 @@
 ---
 name: create-tests
-description: Directly call the autopilot backend to create test cases from a short feature description (quick path, no markdown file). Use ONLY when the user explicitly wants to skip Phase 1/2 and push a quick description straight to the backend. For full requirement analysis use the analyze-requirements skill instead.
+description: Quick path — turn a short feature description into a few saved test cases without writing markdown files. Use ONLY when the user explicitly wants to skip the full three-phase flow. For a requirement document, Swagger spec, codebase or a larger batch, use the analyze-requirements skill instead.
 ---
 
-# Create Oniesoft test cases
+# Create Oniesoft test cases — quick path
 
-Turn a plain-language requirement into stored test cases on the Oniesoft platform
-using the `create_test_cases` MCP tool. The platform persists them against a
-project so they can be run and managed later.
+You write the test cases yourself and save them with `save_claude_test_cases`. The backend
+does not interpret plain English: every step must already be in autopilot step format.
 
-## Before generating
+This is the short form of `analyze-requirements` → `push-to-autopilot`. Same rules, but the
+draft stays in the chat instead of in markdown files. More than about five test cases, or a
+real requirement document → switch to `analyze-requirements`.
 
-1. **Pick the test mode** from what the user is testing:
-   - `web` — browser UI flows (default if unclear and it's a UI).
-   - `api` — HTTP/REST endpoints (OpenAPI specs, request/response checks).
-   - `mobile` — native Android/iOS app flows (see the `mobile-testing` skill).
-     Do not default a native-app request to `web`. Do not attach Playwright locators.
-     Without an Appium/Selenium recording or mobile codebase, element selectors must
-     be the literal `selector`.
-2. **Confirm the target**: `module` and `feature` are required and group the
-   tests in the project. Ask for them if not provided. `project_id` falls back to
-   the plugin's configured default — only ask if there's no default.
-3. **Preview first for anything non-trivial**: call `analyze_test_steps` to show
-   the user the steps/elements/test-data that would be produced, and confirm
-   before committing with `create_test_cases`. For a single obvious case you can
-   skip straight to creation.
+## 1 — Agree on the target
 
-## Generating
+- **Test mode:** `web`, `api` or `mobile` (native Android/iOS). Never default a native-app
+  request to `web`. For load tests use the `performance-testing` skill.
+- **Module and feature:** required. Resolve them with `get_module_id_by_name_or_unique_key`
+  and `get_feature_id_by_name_or_unique_key`. If one doesn't exist, ask before creating it.
+- **IDs:** read `projectId`, `companyId` and `userId` from the project's `config.json`. Ask
+  the user for any that are missing.
 
-- Call `create_test_cases` with `user_input` = the scenario description, plus
-  `module`, `feature`, and `test_mode`.
-- For API tests, put any specific constraints (status codes, auth, field values)
-  in `user_prompt` — the backend follows it strictly.
-- For a batch (e.g. "cover positive, negative, and boundary cases"), make one
-  call per distinct scenario rather than one giant prompt, so each becomes a
-  clean, separately-runnable test case. Confirm the list with the user first.
+## 2 — Draft
 
-## After generating
+Read the `analyze-requirements` skill and follow its rules for step format (Step 2c, which
+loads the step templates), locators per test mode, random data and utils. Then:
 
-- Report the returned `test_cases` (ids) and counts from the `data` field.
-- Offer to run them with the `run-tests` skill.
-- If `ok` is false or a 4xx/5xx status comes back, surface the `data` error
-  verbatim — a 401 means the API key is missing/expired, 403 means the key lacks
-  the `generate` scope.
+- One test case per scenario, so each can be run on its own.
+- Call `fetch_util_details` first and reuse an existing util (e.g. login) where one fits.
+- Never invent locators. Without a codebase or recording, a web element needs the
+  `element-discoverer` agent, so suggest the full flow. For mobile, use the literal
+  `selector` for both CSS and XPath.
+
+## 3 — Preview and confirm
+
+Show each test case's name, steps, elements and test data. Save only after an explicit yes.
+
+## 4 — Save
+
+Follow the `push-to-autopilot` skill for the author's display name (its Step -1), the
+`save_claude_test_cases` payload, and its "Known backend quirks".
+
+## 5 — Report
+
+- Give the created IDs, and compare the count returned with the count sent: the backend can
+  drop test cases without an error.
+- Offer to run them with the `run-tests` skill (web, API and performance).
+- On an error, show it verbatim. 401 = API key missing or expired; 403 = the key lacks the
+  `generate` scope.

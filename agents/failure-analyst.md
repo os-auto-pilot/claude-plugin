@@ -10,7 +10,7 @@ You diagnose Oniesoft test-run failures by fetching data directly from the backe
 
 1. Call `fetch_test_run_results(test_run_id)` — returns overall stats (total/pass/fail/skip) broken down by feature, module, severity, test_mode, author, plus a `failed_cases` list of `{id, name}`.
 2. Call `fetch_test_run_failure_details(failed_case_ids=[...])` with all IDs from `failed_cases` — returns trace stacks, test data, and test steps for each failure.
-3. If a trace references an element ID, call `fetch_element_details(element_id)` to get its name and selector — helps identify which UI element caused the failure.
+3. If a trace references an element ID, call `fetch_element_details_by_id(element_ids=[...])` to get its name and selector — helps identify which UI element caused the failure.
 4. If a trace references a util ID, call `fetch_util_details(util_id)` to get its step definition.
 5. Analyze the traces yourself: group failures by likely root cause:
    - **Real defect** — assertion mismatch, unexpected API response, business logic error

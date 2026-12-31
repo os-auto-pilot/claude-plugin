@@ -1,6 +1,6 @@
 ---
 name: push-to-autopilot
-description: Phase 3 — read enriched manual test case markdown files and push them to the autopilot backend in batches using create_test_cases. Use when the user wants to save, upload, or push their test cases to the platform after Phase 1 and Phase 2 are complete.
+description: Phase 3 — read enriched manual test case markdown files and push them to the autopilot backend in batches using save_claude_test_cases. Use when the user wants to save, upload, or push their test cases to the platform after Phase 1 and Phase 2 are complete.
 ---
 
 # Push Test Cases to Autopilot Backend — Phase 3
@@ -16,12 +16,13 @@ Both `save_claude_utils` (`userName` field) and `save_claude_test_cases`
 (`created_by` field) require a **plain human display name** — e.g. `"Surya"` —
 never an email address and never a UUID.
 
-1. Call `get_user_details_by_id_or_email_or_unique_key` with whatever identifier
-   you have (the session's user email is usually available in context) and the
-   project's `companyId` (read from `config.json` per `CLAUDE.md` — do **not**
+1. Call `get_user_details_by_id_or_email_or_unique_key` with `identifier` =
+   the `userId` from `config.json` (not the Claude session's email, which may not
+   be the user's Oniesoft login) and the project's `companyId` (also read from `config.json` in the project folder — do **not**
    invent or zero-fill a placeholder `companyId`; if `config.json` is missing
-   or has no `companyId`, ask the user for it before calling this tool, exactly
-   as `CLAUDE.md` already instructs for missing project/company/user IDs).
+   or has no `companyId`, ask the user for it before calling this tool. Do the
+   same for a missing `projectId` or `userId`, and never search credential or
+   settings files for them).
 2. Take **`empName`** from the response — that is the field to use, not
    `email`, not `userId`, not `empId`.
 3. Use that name verbatim as `userName` in every `save_claude_utils` call and
@@ -215,8 +216,9 @@ After all batches for a file are pushed:
 
 ## Error handling
 
-- **401** — API key missing or expired. Ask the user to check `platform_api_key`
-  in plugin settings.
+- **401** — API key missing or expired. Ask the user to check
+  `PLATFORM_API_KEY` in the project's `.env` file, then restart the session. Never
+  read that file or ask for the key in chat.
 - **403** — API key lacks `generate` scope. User needs to regenerate with the
   correct scopes.
 - **4xx/5xx** — surface the error verbatim and skip that batch; continue with
@@ -277,6 +279,5 @@ afterward.
 The `save_claude_test_cases` endpoint runs zero LLM — it only applies a regex
 normaliser to fix minor spacing issues (e.g. `navigateto` → `navigate to`).
 Steps must already be in autopilot format as described in the
-`analyze-requirements` skill's step format guide. If steps are in plain English
-rather than autopilot format, use `create_test_cases` instead (which does run LLM
-analysis) and accept that element locators will not be preserved.
+`analyze-requirements` skill's step format guide. If steps are in plain English,
+rewrite them in autopilot format before pushing; no tool converts them.

@@ -21,7 +21,10 @@ import httpx
 # --- Configuration (injected by the plugin's .mcp.json from userConfig) --------
 PLATFORM_API_URL = os.environ.get("PLATFORM_API_URL", "http://localhost:8000").rstrip("/")
 BACKEND_URL = os.environ.get("BACKEND_URL", "http://localhost:8088").rstrip("/")
-API_KEY = os.environ.get("PLATFORM_API_KEY", "Oniesoft@123dfgewerrt")
+# The tunnel client listens here on the machine a phone or emulator is connected to.
+LOCAL_AGENT_URL = "http://localhost:1212/machine-id"
+# No fallback on purpose: a key shipped in the plugin would be shared by every user.
+API_KEY = os.environ.get("PLATFORM_API_KEY", "").strip()
 DEFAULT_PROJECT_ID = os.environ.get("PLATFORM_PROJECT_ID", "") or None
 DEFAULT_USER_ID = os.environ.get("PLATFORM_USER_ID", "") or None
 DEFAULT_COMPANY_ID = os.environ.get("PLATFORM_COMPANY_ID", "") or None
@@ -62,6 +65,13 @@ _TIMEOUT = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
 
 _client: httpx.AsyncClient | None = None
 
+_MISSING_KEY_HELP = (
+    "No Oniesoft API key is configured, so nothing was sent. Tell the user to create "
+    "a key in the platform (Users -> API Keys), add PLATFORM_API_KEY=<their key> to the "
+    "`.env` file in their project folder (or set it in the OS environment), then "
+    "restart the session. Do not ask them to paste the key into the chat."
+)
+
 
 def _headers() -> dict[str, str]:
     # Deliberately no default Content-Type here. Every JSON call below passes
@@ -79,6 +89,8 @@ def get_client() -> httpx.AsyncClient:
     """Lazily create one shared AsyncClient for the process."""
     global _client
     if _client is None:
+        if not API_KEY:
+            raise RuntimeError(_MISSING_KEY_HELP)
         _client = httpx.AsyncClient(timeout=_TIMEOUT, headers=_headers())
     return _client
 
@@ -137,6 +149,20 @@ async def post_backend_multipart(
 async def get_backend(path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
     resp = await get_client().get(f"{BACKEND_URL}{path}", params=params)
     return _result(resp)
+
+async def get_local_agent() -> dict[str, Any] | None:
+    """Identity of the tunnel client running on this computer, or None if there is none.
+
+    Deliberately not the shared client: that one adds the API key to every request.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=2.0, trust_env=False) as local:
+            resp = await local.get(LOCAL_AGENT_URL)
+        data = resp.json() if resp.is_success else None
+    except (httpx.HTTPError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
 
 async def patch_backend(path: str, payload: dict[str, Any]) -> dict[str, Any]:
     resp = await get_client().patch(f"{BACKEND_URL}{path}", json=payload)

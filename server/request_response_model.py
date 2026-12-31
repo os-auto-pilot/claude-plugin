@@ -887,7 +887,18 @@ class RunTestCaseInput(BaseModel):
     )
     platform: Optional[str] = Field(
         "server,server",
-        description="Platform in which to execute the test case, either in server or local. For server 'server, server' and for local 'local, machineId'",
+        description=(
+            "Where to run. Web and API: 'server,server' (default) or 'local,<machineId>'. "
+            "Mobile: required, the `platform` value of the device chosen from "
+            "get_mobile_devices_assigned_to_user; the server default doesn't work."
+        ),
+    )
+    apkId: Optional[uuid.UUID] = Field(
+        None,
+        description=(
+            "ID of the uploaded app to test, from get_mobile_apps. Required for Mobile "
+            "test cases, leave out for every other test mode."
+        ),
     )
     # Load profile — Performance test cases only. Left as None rather than given
     # defaults here on purpose: the backend's LoadProfileValidator already owns the
@@ -919,6 +930,12 @@ class RunTestCaseInput(BaseModel):
             f"backend default ('{DEFAULT_DURATION}')."
         ),
     )
+
+    @field_validator("platform")
+    @classmethod
+    def strip_platform_spaces(cls, value: Optional[str]) -> Optional[str]:
+        """'local, <id>' -> 'local,<id>': the agent uses the parts exactly as sent."""
+        return ",".join(p.strip() for p in value.split(",")) if value else value
 
     @field_validator("rampPattern", mode="before")
     @classmethod
@@ -967,6 +984,88 @@ class RunTestCaseInput(BaseModel):
                 f"Autopilot portal instead: {AUTOPILOT_PORTAL_URL}"
             )
         return raw
+
+
+class GetMobileAppsInput(BaseModel):
+    """Input for listing the mobile apps uploaded to a project"""
+
+    projectId: Optional[uuid.UUID] = Field(
+        None, description="ID of the project whose apps to list"
+    )
+
+
+class MobileAppOutput(BaseModel):
+    """An uploaded mobile app"""
+
+    id: uuid.UUID = Field(..., description="Pass as `apkId` to run_test_case")
+    uniqueKey: Optional[str] = None
+    fileName: Optional[str] = None
+    fileOriginalName: Optional[str] = None
+    os: Literal["Android", "iOS"] = Field(
+        ..., description="The device must run the same operating system"
+    )
+    uploadBy: Optional[str] = None
+    createdAt: Optional[str] = None
+
+
+class GetMobileDevicesInput(BaseModel):
+    """Input for listing the devices a user can run mobile tests on"""
+
+    userID: uuid.UUID = Field(..., description="ID of the user running the test")
+    projectId: Optional[uuid.UUID] = Field(
+        None, description="ID of the project the devices are assigned in"
+    )
+
+
+class MobileDeviceOutput(BaseModel):
+    """A device for mobile runs. Never add the integration's username, accessKey or url
+    here: they are the customer's Sauce Labs / BrowserStack credentials."""
+
+    platform: str = Field(..., description="Pass unchanged as `platform` to run_test_case")
+    type: str = Field(..., description="'local', 'sauce-labs' or 'browser-stack'")
+    deviceName: str
+    platformVersion: Optional[str] = Field(default=None, description="OS version of the device")
+    bookToUse: bool = Field(
+        default=False, description="True if the platform marks this device as 'Book to Use'"
+    )
+
+
+class CheckLocalMobileSetupInput(BaseModel):
+    """Input for checking this computer's setup for local mobile runs"""
+
+    apkId: Optional[uuid.UUID] = Field(
+        None,
+        description=(
+            "App under test, from get_mobile_apps. When given, running devices also report "
+            "whether it is installed."
+        ),
+    )
+
+
+class StartLocalMobileSetupInput(BaseModel):
+    """Input for getting this computer ready for a local mobile run"""
+
+    deviceId: str = Field(
+        ..., description="`id` of the device the user chose from check_local_mobile_setup"
+    )
+    apkId: uuid.UUID = Field(..., description="App under test, from get_mobile_apps")
+    appPath: Optional[str] = Field(
+        None,
+        description=(
+            "App file on this computer to install on the device first: .apk for Android, "
+            ".app for an iOS simulator. Only a path the user gave."
+        ),
+    )
+    tunnelClientPath: Optional[str] = Field(
+        None, description="Folder of a tunnel client the user already has, if it wasn't found"
+    )
+    confirmedDownloads: list[Literal["tunnel-client", "appium", "appium-driver"]] = Field(
+        default_factory=list,
+        description=(
+            "Downloads the user has agreed to in this conversation. Never fill this in "
+            "without asking them; leave it empty on the first call."
+        ),
+    )
 
 
 class ScheduleTestRunInput(BaseModel):
@@ -1173,20 +1272,26 @@ class TestCaseResultOutput(BaseModel):
     """Model representing the output for waiting for execution of a test case"""
 
     testCaseId: uuid.UUID = Field(..., description="ID of the test case")
-    status: Literal["Pass", "Fail", "Abort"] = Field(
+    status: Literal["Pass", "Fail", "Skip", "Aborted", "In Progress"] = Field(
         ...,
-        description="Execution status of the test case, which can be 'Pass', 'Fail', 'Abort'",
+        description=(
+            "'Pass', 'Fail', 'Skip' or 'Aborted' once finished. 'In Progress' means it is "
+            "still running: call wait_for_test_execution_completion again."
+        ),
     )
     executeTime: str = Field(
-        ..., description="Execution date and time of the test case"
+        default="", description="How long the test case took, e.g. '5321 ms'; empty if unknown"
     )
     traceStack: str = Field(
-        ...,
+        default="",
         description="Complete log of test case with each test step and its execution status",
     )
     imageUrl: str = Field(
-        ...,
+        default="",
         description="Screenshot url of the failed test case"
+    )
+    message: str = Field(
+        default="", description="Extra context when there is no normal result to show"
     )
 
 
@@ -1422,8 +1527,8 @@ class GetDefectOrTaskDetailsByNameOrUniqueKeyInput(BaseModel):
         return _normalize_csv_filter(value)
 
 
-class GetDefectOrTaskDetailsOutput(BaseModel):
-    """Model representing the output for retrieving defect or task details by name or unique key"""
+class _ItemDetailsOutput(BaseModel):
+    """Fields shared by defect, task and todo search results. Each adds its own `status`."""
 
     id: uuid.UUID = Field(..., description="ID of the defect or task")
     title: str = Field(..., description="Title of the defect or task")
@@ -1439,6 +1544,29 @@ class GetDefectOrTaskDetailsOutput(BaseModel):
     state: Optional[Literal["Open", "Inprogress", "Reopened", "Closed", "Rejected"]] = (
         Field(None, description="State of the defect or task")
     )
+    assignedTo: Optional[str] = Field(
+        None, description="Name of the user to whom the defect or task is assigned"
+    )
+    assignedToUUID: Optional[str] = Field(
+        None, description="UUID of the current assignee, when the backend returns it"
+    )
+    createdBy: Optional[str] = Field(
+        None, description="Name of the user who created the defect or task"
+    )
+    createdAt: Optional[str] = Field(
+        None, description="Creation date of the defect or task"
+    )
+    assignedBy: Optional[str] = Field(
+        None, description="Name of the user who assigned the defect or task"
+    )
+    targetDate: Optional[str] = Field(
+        None, description="Target date of the defect or task"
+    )
+
+
+class GetDefectOrTaskDetailsOutput(_ItemDetailsOutput):
+    """Model representing the output for retrieving defect or task details by name or unique key"""
+
     status: Optional[
         Literal[
             "Assigned",
@@ -1460,24 +1588,6 @@ class GetDefectOrTaskDetailsOutput(BaseModel):
     ] = Field(
         None,
         description="Status of the defect or task to filter by when retrieving defect or task details",
-    )
-    assignedTo: Optional[str] = Field(
-        None, description="Name of the user to whom the defect or task is assigned"
-    )
-    assignedToUUID: Optional[str] = Field(
-        None, description="UUID of the current assignee, when the backend returns it"
-    )
-    createdBy: Optional[str] = Field(
-        None, description="Name of the user who created the defect or task"
-    )
-    createdAt: Optional[str] = Field(
-        None, description="Creation date of the defect or task"
-    )
-    assignedBy: Optional[str] = Field(
-        None, description="Name of the user who assigned the defect or task"
-    )
-    targetDate: Optional[str] = Field(
-        None, description="Target date of the defect or task"
     )
 
 
@@ -2241,7 +2351,7 @@ class GetTasksWithFiltersInput(GetDefectOrTaskDetailsByNameOrUniqueKeyInput):
         return normalized
 
 
-class GetTaskDetailsOutput(GetDefectOrTaskDetailsOutput):
+class GetTaskDetailsOutput(_ItemDetailsOutput):
     """Task search result — status is free text so any task status parses."""
 
     status: Optional[str] = Field(None, description="Status of the task")

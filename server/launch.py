@@ -29,7 +29,13 @@ DATA_DIR = os.environ.get("CLAUDE_PLUGIN_DATA") or os.path.join(PLUGIN_ROOT, ".d
 SNAPSHOT_PATH = os.path.join(DATA_DIR, "active_project.json")
 
 #: Settings loaded from the workspace ``.env`` (gap-fill only).
-_ENV_OVERRIDABLE = ("PLATFORM_API_KEY", "PLATFORM_API_URL", "BACKEND_URL")
+_ENV_OVERRIDABLE = (
+    "PLATFORM_API_KEY",
+    "PLATFORM_API_URL",
+    "BACKEND_URL",
+    # Passed on to the tunnel client for local mobile runs.
+    "TUNNEL_SERVER_URL",
+)
 
 
 def _read_snapshot() -> dict:

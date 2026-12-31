@@ -18,7 +18,7 @@ endpoint is involved.
    broken down by feature, module, severity, test mode, author) and a `failed_cases` list.
 2. Call `fetch_test_run_failure_details(failed_case_ids=[...])` with all IDs from
    `failed_cases` to retrieve trace stacks, test data, and test steps.
-3. If a trace references an element ID → call `fetch_element_details(element_id)` for
+3. If a trace references an element ID → call `fetch_element_details_by_id(element_ids=[...])` for
    the element name and selector context.
 4. If a trace references a util ID → call `fetch_util_details(util_id)` for the step
    definition.

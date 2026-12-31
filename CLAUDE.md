@@ -1,5 +1,9 @@
 # Oniesoft Auto-Pilot Claude Plugin
 
+> **For people working on this repo only.** Claude Code does not load a plugin's `CLAUDE.md`
+> for its users. A rule users need must also be in `SERVER_INSTRUCTIONS` (`server/tools.py`,
+> rules for every conversation) or in the relevant skill or agent.
+
 ## Project Overview
 
 This is a Claude Code plugin (MCP server) that integrates Claude with the Oniesoft test automation platform. It lets Claude author, push, run, and analyze test cases via MCP tools. The plugin has three layers:
@@ -159,6 +163,7 @@ password_i1_3fa85f64-5717-4562-b3fc-2c963f66afa6 = AdminPass@1
 | `server/tools.py` | All MCP tool definitions (~40 tools) |
 | `server/request_response_model.py` | All Pydantic request/response models |
 | `server/client.py` | Thin HTTP client (no business logic) |
+| `server/local_mobile.py` | Finds local devices; starts/stops emulator, Appium and tunnel client. Tracks what it started in `<data>/local_mobile/started.json` so `stop` never touches the user's own processes |
 | `skills/analyze-requirements/SKILL.md` | Phase 1 skill — requirement analysis + util/test case generation |
 | `skills/push-to-autopilot/SKILL.md` | Phase 3 skill — push markdown to backend |
 | `skills/run-tests/SKILL.md` | Run test cases or test runs (incl. Performance load profile) |
@@ -182,12 +187,13 @@ password_i1_3fa85f64-5717-4562-b3fc-2c963f66afa6 = AdminPass@1
 | `save_claude_utils` | Batch-create utils identified by Claude; returns UUIDs — call before `save_claude_test_cases` |
 | `save_claude_test_cases` | Batch-create test cases authored by Claude; no LLM re-analysis |
 | `fetch_util_details` | Search/filter existing utils by name, module, feature, testMode |
-| `create_util` | Create a single util directly via backend (use `save_claude_utils` for Claude-authored batches) |
 | `fetch_test_run_results` | Get all results for a completed run |
 | `fetch_test_run_failure_details` | Get stack traces for failed cases |
 | `get_feature_id_by_name_or_unique_key` | Resolve feature UUID — needed before pushing test cases or utils |
 | `upload_datafile` | Upload a CSV data file to `datafiles/v1/upload`; returns the file `id` used in a test case's `file_ids` |
-| `run_test_case` | Start one test case; carries the load profile for Performance cases |
+| `run_test_case` | Start one test case; carries the load profile for Performance cases, and the app + device for Mobile |
+| `get_mobile_apps` / `get_mobile_devices_assigned_to_user` | Choices for a Mobile run. The device endpoint also returns device cloud credentials; the tool must never pass them on |
+| `wait_for_test_execution_completion` | Wait up to ~3.5 min per call; `In Progress` means call it again. Completion comes from the test case's own status, the verdict from its result rows |
 | `get_environments_assigned_to_user` | List a user's environments — the source for any environment prompt |
 | `schedule_test_run` | Set an existing test run to execute later; `environment` is a **name**, not a UUID |
 | `get_users_assigned_to_project` | List users on a project — assignee picker for defect creation |
