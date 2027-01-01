@@ -23,11 +23,12 @@ def mac(monkeypatch, tmp_path):
     """A computer with one phone and everything installed; tests take things away."""
     folder = tmp_path / "tunnel-client"
     (folder / "node_modules" / "ws").mkdir(parents=True)
+    (folder / "node_modules" / "playwright").mkdir()
     (folder / "tunnel_client.js").write_text("")
     (folder / "package.json").write_text("{}")
     w = {
         "devices": [dict(PHONE)], "drivers": {"uiautomator2"}, "appium": False, "agent": None,
-        "installed": True, "runs": [], "spawned": [], "killed": [], "folder": folder,
+        "installed": True, "browser": True, "runs": [], "spawned": [], "killed": [], "folder": folder,
         "commands": {},
     }
 
@@ -35,6 +36,10 @@ def mac(monkeypatch, tmp_path):
         w["runs"].append([str(c) for c in cmd])
         if "clone" in cmd:
             return w.get("clone", (0, ""))
+        if "-e" in cmd:
+            return (0 if w["browser"] else 1), ""
+        if "cli.js" in str(cmd[1]):
+            w["browser"] = True
         return 0, "Success"
 
     class Proc:
@@ -240,3 +245,42 @@ def test_no_ios_outside_a_mac(monkeypatch):
     monkeypatch.setattr(lm, "_os_name", lambda: "Windows")
     monkeypatch.setattr(lm, "run", lambda *a, **k: pytest.fail("should not run anything"))
     assert lm.ios_devices() == []
+
+
+# ------------------------------------------------------------------------ web ----
+def test_web_needs_no_device_java_or_driver(mac, monkeypatch):
+    monkeypatch.setattr(lm, "list_devices", lambda: pytest.fail("should not look for devices"))
+    monkeypatch.setattr(lm, "_java_home", lambda: None)
+    mac["drivers"] = set()
+    out = lm.start_web()
+    assert (out["status"], out["platform"]) == ("ready", "local,abc")
+    assert [s[0] for s in mac["spawned"]] == ["appium", "tunnel"]
+    config = json.loads((Path(client._DATA_DIR) / "local_mobile/appium.config.json").read_text())
+    assert "default-capabilities" not in config["server"]
+
+
+@pytest.mark.parametrize("browser, name", [("Chrome", "chromium"), ("Firefox", "firefox"), ("Safari", "webkit")])
+def test_web_browser_is_installed_only_after_a_yes(mac, browser, name):
+    mac["browser"] = False
+    out = lm.start_web(browser)
+    assert [d["name"] for d in out["downloads"]] == ["browser"]
+    assert mac["spawned"] == [] and not any("install" in c for c in mac["runs"])
+    assert lm.start_web(browser, confirmed=["browser"])["status"] == "ready"
+    assert [c[2:] for c in mac["runs"] if "install" in c] == [["install", name]]
+
+
+def test_new_user_is_asked_about_all_web_downloads_at_once(mac):
+    (mac["folder"] / "tunnel_client.js").unlink()
+    assert [d["name"] for d in lm.check_web()["downloadsNeeded"]] == ["tunnel-client", "browser"]
+    assert [d["name"] for d in lm.start_web()["downloads"]] == ["tunnel-client", "browser"]
+
+
+def test_web_keeps_a_mobile_appium_and_mobile_then_pins_its_device(mac):
+    lm.start("R5CT", APP)
+    lm.start_web()
+    assert mac["killed"] == []
+    lm.stop()
+    mac.update(killed=[], spawned=[], appium=False, agent=None)
+    lm.start_web()
+    lm.start("R5CT", APP)
+    assert [s[0] for s in mac["spawned"]] == ["appium", "tunnel", "appium"]

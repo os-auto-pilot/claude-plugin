@@ -1,4 +1,4 @@
-"""Choosing an app and device, and starting Mobile test cases."""
+"""Choosing where to run, and starting Web and Mobile test cases."""
 
 from __future__ import annotations
 
@@ -16,8 +16,9 @@ import pytest  # noqa: E402
 from server import client, tools  # noqa: E402
 from server.request_response_model import (  # noqa: E402
     GetMobileAppsInput,
-    GetMobileDevicesInput,
+    GetRunLocationsInput,
     RunTestCaseInput,
+    StartLocalSetupInput,
 )
 
 PROJECT, USER, CASE, ENV, APP, DEVICE = (uuid.uuid4() for _ in range(6))
@@ -33,7 +34,7 @@ def _device(**kw):
 
 @pytest.fixture
 def backend(monkeypatch):
-    state = {"mode": "Mobile", "devices": [], "device_status": 200, "apps": [], "local": None,
+    state = {"mode": "Mobile", "devices": [], "device_status": 200, "apps": [],
              "runs": []}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -48,17 +49,13 @@ def backend(monkeypatch):
         assert path == f"/apk-files/v1/apk-files/{PROJECT}"
         return httpx.Response(200, json=state["apps"])
 
-    async def local():
-        return state["local"]
-
     monkeypatch.setattr(client, "_client", httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-    monkeypatch.setattr(client, "get_local_agent", local)
     return state
 
 
-async def _devices():
-    return await tools.get_mobile_devices_assigned_to_user(
-        GetMobileDevicesInput(userID=USER, projectId=PROJECT)
+async def _places(mode):
+    return await tools.get_run_locations(
+        GetRunLocationsInput(testMode=mode, userID=USER, projectId=PROJECT)
     )
 
 
@@ -75,29 +72,26 @@ async def test_apps_are_newest_first_with_their_os(backend):
     assert [(a.fileName, a.os) for a in apps] == [("new", "iOS"), ("old", "Android")]
 
 
-async def test_devices_skip_web_browsers_and_never_expose_credentials(backend):
-    backend["devices"] = [_device(), _device(testMode="Web"), _device(integrationType="sauce-labs", testMode="Mobile")]
-    devices = await _devices()
-    assert [d.platform for d in devices] == [f"browser-stack,{DEVICE}", f"sauce-labs,{DEVICE}"]
-    assert "SECRET" not in "".join(d.model_dump_json() for d in devices)
+async def test_this_computer_is_first_and_the_only_recommended_place(backend):
+    backend["devices"] = [_device(), _device(testMode="Web", browser="Chrome", browserVersion="latest",
+                                             os="Windows", platformVersion="11"),
+                          _device(integrationType="sauce-labs", testMode="Mobile")]
+    web, mobile = await _places("Web"), await _places("Mobile")
+    assert [(p.type, p.platform) for p in web] == [
+        ("local", None), ("server", "server,server"), ("browser-stack", f"browser-stack,{DEVICE}")]
+    assert web[2].name == "Chrome latest on Windows 11"
+    assert [(p.type, p.platform) for p in mobile] == [
+        ("local", None), ("browser-stack", f"browser-stack,{DEVICE}"), ("sauce-labs", f"sauce-labs,{DEVICE}")]
+    for places in (web, mobile):
+        assert [p.recommended for p in places] == [True] + [False] * (len(places) - 1)
+        assert "SECRET" not in "".join(p.model_dump_json() for p in places)
 
 
-async def test_device_lookup_error_does_not_expose_credentials(backend):
+async def test_lookup_error_does_not_expose_credentials(backend):
     backend.update(devices=[_device()], device_status=500)
     with pytest.raises(Exception) as exc:
-        await _devices()
+        await _places("Mobile")
     assert "500" in str(exc.value) and "SECRET" not in str(exc.value)
-
-
-@pytest.mark.parametrize("local, shown", [
-    ({"id": "abc", "tunnelConnected": True}, True),
-    ({"id": "abc"}, True),  # older tunnel client
-    ({"id": "abc", "tunnelConnected": False}, False),
-    (None, False),
-])
-async def test_this_computer_is_listed_only_when_its_tunnel_is_up(backend, local, shown):
-    backend["local"] = local
-    assert [d.platform for d in await _devices()] == (["local,abc"] if shown else [])
 
 
 async def test_mobile_run_sends_app_and_device(backend):
@@ -118,25 +112,36 @@ async def test_incomplete_mobile_run_is_not_started(backend, kw, missing):
     assert backend["runs"] == []
 
 
-@pytest.mark.parametrize("mode", ["Web", "API", "Performance"])
-async def test_other_modes_run_as_before(backend, mode):
+async def test_mobile_never_runs_on_the_server(backend):
+    with pytest.raises(ValueError, match="nothing was started"):
+        await _run(apkId=APP, platform="server,server")
+    assert backend["runs"] == []
+
+
+@pytest.mark.parametrize("kw", [{}, {"platform": f"sauce-labs,{DEVICE}"}])
+async def test_web_is_not_started_without_a_place_that_works(backend, kw):
+    backend["mode"] = "Web"
+    with pytest.raises(ValueError, match="nothing was started"):
+        await _run(**kw)
+    assert backend["runs"] == []
+
+
+@pytest.mark.parametrize("platform", ["local,abc", "server,server", f"browser-stack,{DEVICE}"])
+async def test_web_runs_where_the_user_chose(backend, platform):
+    backend["mode"] = "Web"
+    await _run(platform=platform)
+    assert backend["runs"][0]["platform"] == platform
+
+
+@pytest.mark.parametrize("mode", ["API", "Performance"])
+async def test_other_modes_run_on_the_server_without_asking(backend, mode):
     backend["mode"] = mode
     await _run()
     assert set(backend["runs"][0]) == {"testCaseId", "browserType", "envId", "platform", "userId"}
     assert backend["runs"][0]["platform"] == "server,server"
 
 
-async def test_local_agent_is_asked_without_the_api_key(monkeypatch):
-    seen = []
-
-    def handler(request):
-        seen.append(request)
-        return httpx.Response(200, json={"id": "abc"})
-
-    real = httpx.AsyncClient
-    monkeypatch.setattr(
-        client.httpx, "AsyncClient",
-        lambda **kw: real(transport=httpx.MockTransport(handler), **kw),
-    )
-    assert await client.get_local_agent() == {"id": "abc"}
-    assert seen[0].url.host == "localhost" and "x-api-key" not in seen[0].headers
+def test_mobile_setup_needs_a_device_and_an_app():
+    StartLocalSetupInput(testMode="Web")
+    with pytest.raises(ValueError, match="deviceId"):
+        StartLocalSetupInput(testMode="Mobile", apkId=APP)

@@ -30,7 +30,8 @@ Rules for the Oniesoft Auto-Pilot tools:
 - IDs: read companyId, projectId and userId from `config.json` in the user's project folder and pass them explicitly. If one is missing, ask the user. Never invent or zero-fill an ID, and never search credential or settings files for it.
 - Access: use only these MCP tools. Never call the Oniesoft APIs directly and never read or ask for the API key. If no tool covers a request (e.g. epics, stories, sprints), say it isn't supported yet and point to the Oniesoft web app.
 - Names: created_by, userName, uploaded_by and other author fields take a display name: `empName` from get_user_details_by_id_or_email_or_unique_key. Never an email or UUID; the backend can drop the whole batch without saying why.
-- Running a test case, or explaining why a single one failed: load the run-tests skill first and follow it, also for mobile.
+- Running a test case, or explaining why a single one failed: load the run-tests skill first and follow it.
+- Web and Mobile runs: always ask where to run unless the user said so. Offer this computer (Local) first, as recommended.
 - Mobile "element not found": the app may have closed mid-test, which the trace doesn't show. Ask if the test passed before and offer one re-run before blaming the locator, the waits or the setup, or suggesting test changes.
 - Test-run analysis (why it failed, comparing runs, stack traces): delegate to the auto-pilot:failure-analyst subagent.
 - Defects, tasks and todos: delegate to the auto-pilot:defect-creator subagent, or follow the manage-defect-or-task skill through its confirmation step before any create, update or comment. When discussing an existing item, read its comments too.
@@ -1197,49 +1198,53 @@ async def get_mobile_apps(input: GetMobileAppsInput) -> list[MobileAppOutput]:
     ]
 
 
-@mcp.tool("get_mobile_devices_assigned_to_user")
-async def get_mobile_devices_assigned_to_user(
-    input: GetMobileDevicesInput,
-) -> list[MobileDeviceOutput]:
+def _location_name(d: dict[str, Any], web: bool) -> str:
+    if web:
+        browser = f"{d.get('browser') or 'Browser'} {d.get('browserVersion') or ''}".strip()
+        return f"{browser} on {d.get('os') or ''} {d.get('platformVersion') or ''}".strip()
+    return f"{d.get('deviceName') or 'Unnamed device'} {d.get('platformVersion') or ''}".strip()
+
+
+@mcp.tool("get_run_locations")
+async def get_run_locations(input: GetRunLocationsInput) -> list[RunLocationOutput]:
     """
-    List where a user can run Mobile test cases: the Sauce Labs and BrowserStack devices
-    assigned to them, plus the phone or emulator connected to this computer when the
-    Oniesoft tunnel client is running here.
+    List where a Web or Mobile test case can run, for the user to choose from: this computer
+    (recommended), the Oniesoft server (Web only), and the BrowserStack or Sauce Labs
+    browsers and devices assigned to the user. Always ask; never choose for the user.
     """
-    resp, local = await asyncio.gather(
-        client.get_backend(
-            f"/integration/v1/get-env-users/{input.userID}/{_project(input.projectId)}"
-        ),
-        client.get_local_agent(),
+    web = input.testMode == "Web"
+    resp = await client.get_backend(
+        f"/integration/v1/get-env-users/{input.userID}/{_project(input.projectId)}"
     )
     if resp["status_code"] != 200:
         # No response body here: it could contain device cloud credentials.
-        raise Exception(f"Failed to list mobile devices: HTTP {resp['status_code']}")
+        raise Exception(f"Failed to list where tests can run: HTTP {resp['status_code']}")
 
-    devices = []
-    # Older tunnel clients don't report tunnelConnected; only an explicit False rules it out.
-    if local and local.get("id") and local.get("tunnelConnected") is not False:
-        devices.append(
-            MobileDeviceOutput(
-                platform=f"local,{local['id']}",
-                type="local",
-                deviceName="Phone or emulator connected to this computer",
-            )
+    places = [
+        RunLocationOutput(
+            type="local",
+            name="This computer" + ("" if web else " (phone, emulator or simulator)"),
+            recommended=True,
+        )
+    ]
+    if web:
+        places.append(
+            RunLocationOutput(type="server", name="Oniesoft server", platform="server,server")
         )
     for d in resp["data"] or []:
-        # The same list holds BrowserStack browsers for web tests.
-        if d.get("testMode") == "Web" or not d.get("integrationType"):
+        # One list holds both kinds. The agent runs Web tests on BrowserStack only.
+        kind = d.get("integrationType")
+        if not kind or (d.get("testMode") == "Web") != web or (web and kind != "browser-stack"):
             continue
-        devices.append(
-            MobileDeviceOutput(
-                platform=f"{d['integrationType']},{d['id']}",
-                type=d["integrationType"],
-                deviceName=d.get("deviceName") or "Unnamed device",
-                platformVersion=d.get("platformVersion"),
+        places.append(
+            RunLocationOutput(
+                type=kind,
+                name=_location_name(d, web),
+                platform=f"{kind},{d['id']}",
                 bookToUse=bool(d.get("enableBook")),
             )
         )
-    return devices
+    return places
 
 
 async def _local_app(apk_id: uuid.UUID) -> dict[str, Any]:
@@ -1258,25 +1263,27 @@ async def _local_app(apk_id: uuid.UUID) -> dict[str, Any]:
 _local_setup_lock = asyncio.Lock()
 
 
-@mcp.tool("check_local_mobile_setup")
-async def check_local_mobile_setup(input: CheckLocalMobileSetupInput) -> dict[str, Any]:
+@mcp.tool("check_local_setup")
+async def check_local_setup(input: CheckLocalSetupInput) -> dict[str, Any]:
     """
-    See whether this computer can run Mobile test cases locally. Changes nothing.
+    See whether this computer can run Web or Mobile test cases. Changes nothing.
 
-    Lists the Android phones and emulators, and on a Mac the iPhones and iOS simulators, with
-    their state; and whether Appium, its drivers and the Oniesoft tunnel client are installed
-    and running. `downloadsNeeded` says what would have to be downloaded per device type.
+    Reports whether Appium and the Oniesoft tunnel client are installed and running, and in
+    `downloadsNeeded` what would have to be downloaded. For Mobile it also lists the Android
+    phones and emulators, and on a Mac the iPhones and iOS simulators, with their state.
     """
+    if input.testMode == "Web":
+        return await asyncio.to_thread(local_mobile.check_web, input.browserType)
     app = await _local_app(input.apkId) if input.apkId else None
     return await asyncio.to_thread(local_mobile.check, app)
 
 
-@mcp.tool("start_local_mobile_setup")
-async def start_local_mobile_setup(input: StartLocalMobileSetupInput) -> dict[str, Any]:
+@mcp.tool("start_local_setup")
+async def start_local_setup(input: StartLocalSetupInput) -> dict[str, Any]:
     """
-    Get this computer ready for a local mobile run: start the chosen device, check the app is
-    on it, then start Appium and the tunnel client. Safe to call again; it continues where it
-    stopped.
+    Get this computer ready for a local run. Web: start Appium and the tunnel client, which
+    opens the browser. Mobile: also start the chosen device first and check the app is on it.
+    Safe to call again; it continues where it stopped.
 
     Returns `status`:
       * needs_confirmation: nothing was changed. Ask the user about each of `downloads`.
@@ -1285,50 +1292,60 @@ async def start_local_mobile_setup(input: StartLocalMobileSetupInput) -> dict[st
       * ready: pass `platform` to run_test_case.
       * failed: `message` says what to fix.
     """
-    app = await _local_app(input.apkId)
+    confirmed: list[str] = [*input.confirmedDownloads]
+    if input.deviceId and input.apkId and input.testMode == "Mobile":
+        app = await _local_app(input.apkId)
+        async with _local_setup_lock:
+            return await asyncio.to_thread(
+                local_mobile.start,
+                input.deviceId, app, input.appPath, input.tunnelClientPath, confirmed,
+            )
     async with _local_setup_lock:
         return await asyncio.to_thread(
-            local_mobile.start,
-            input.deviceId, app, input.appPath, input.tunnelClientPath,
-            list(input.confirmedDownloads),
+            local_mobile.start_web, input.browserType, input.tunnelClientPath, confirmed
         )
 
 
-@mcp.tool("stop_local_mobile_setup")
-async def stop_local_mobile_setup() -> str:
+@mcp.tool("stop_local_setup")
+async def stop_local_setup() -> str:
     """
-    Stop the device, Appium and tunnel client that start_local_mobile_setup started. Anything
-    the user started themselves is left running.
+    Stop the device, Appium and tunnel client that start_local_setup started. Anything the
+    user started themselves is left running.
     """
     async with _local_setup_lock:
         stopped = await asyncio.to_thread(local_mobile.stop)
     return f"Stopped: {', '.join(stopped)}." if stopped else "Nothing started by this plugin is running."
 
 
-async def _check_mobile_run(input: RunTestCaseInput) -> None:
-    """Refuse a Mobile run that has no app or no device: it could only fail later."""
+async def _check_run_choices(input: RunTestCaseInput) -> None:
+    """Refuse a Web or Mobile run until the user has chosen where it runs (and the app)."""
     case = await client.get_backend(f"/testcases/v1/get/{input.testCaseId}")
     if case["status_code"] != 200 or not isinstance(case["data"], dict):
         return  # the run request itself will report what is wrong
-    if str(_unwrap(case["data"]).get("testMode") or "").lower() != "mobile":
+    mode = str(_unwrap(case["data"]).get("testMode") or "").lower()
+    if mode not in ("web", "mobile"):
         return
+    place = (input.platform or "").split(",")[0].lower()
     missing = []
-    if not input.apkId:
+    if mode == "mobile" and not input.apkId:
         missing.append("the app (`apkId`, from get_mobile_apps)")
-    if (input.platform or "").split(",")[0].lower() in ("", "-", "server"):
-        missing.append("the device (`platform`, from get_mobile_devices_assigned_to_user)")
+    if place in ("", "-") or (mode == "mobile" and place == "server"):
+        missing.append("where to run (`platform`, from get_run_locations)")
     if missing:
         raise ValueError(
-            f"This is a Mobile test case, so nothing was started. Missing: "
+            f"This is a {mode.capitalize()} test case, so nothing was started. Missing: "
             f"{' and '.join(missing)}. Let the user choose, then run it again."
         )
+    if mode == "web" and place == "sauce-labs":
+        # The agent would silently use its own browser instead.
+        raise ValueError("Web test cases can't run on Sauce Labs, so nothing was started.")
 
 
 @mcp.tool("run_test_case")
 async def run_test_case(input: RunTestCaseInput) -> str:
     """
-    Run or execute a test case by its ID. Mobile test cases also need `apkId` and a device in
-    `platform`.
+    Run or execute a test case by its ID. Web and Mobile test cases need the `platform` the
+    user chose; Mobile also needs `apkId`.
 
     Args:
         input (RunTestCaseInput): Input containing details for running a test case. The id field in the input is used to identify the test case to be run.
@@ -1336,12 +1353,12 @@ async def run_test_case(input: RunTestCaseInput) -> str:
     Returns:
         str: A message indicating the successful execution of the test case.
     """
-    await _check_mobile_run(input)
+    await _check_run_choices(input)
     payload = {
         "testCaseId": str(input.testCaseId),
         "browserType": input.browserType,
         "envId": str(input.envId),
-        "platform": input.platform,
+        "platform": input.platform or "server,server",
         "userId": str(input.userId),
     }
     if input.apkId:

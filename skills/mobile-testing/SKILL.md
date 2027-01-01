@@ -27,10 +27,10 @@ rules (Playwright recordings, Playwright MCP, `locator_spec` JSON).
 
 ## Running mobile tests
 
-Follow the `run-tests` skill; its Step 2b chooses the app and the device. A mobile test can
-run on:
+Follow the `run-tests` skill; its Step 2b asks for the app and where to run. A mobile test
+can run on:
 
-- a phone, emulator or iOS simulator on this computer. The plugin finds the devices and starts
+- a phone, emulator or iOS simulator on this computer (recommended). The plugin finds the devices and starts
   the emulator or simulator, Appium and the Oniesoft tunnel client itself,
 - a Sauce Labs or BrowserStack device assigned to the user.
 

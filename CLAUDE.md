@@ -191,8 +191,9 @@ password_i1_3fa85f64-5717-4562-b3fc-2c963f66afa6 = AdminPass@1
 | `fetch_test_run_failure_details` | Get stack traces for failed cases |
 | `get_feature_id_by_name_or_unique_key` | Resolve feature UUID — needed before pushing test cases or utils |
 | `upload_datafile` | Upload a CSV data file to `datafiles/v1/upload`; returns the file `id` used in a test case's `file_ids` |
-| `run_test_case` | Start one test case; carries the load profile for Performance cases, and the app + device for Mobile |
-| `get_mobile_apps` / `get_mobile_devices_assigned_to_user` | Choices for a Mobile run. The device endpoint also returns device cloud credentials; the tool must never pass them on |
+| `run_test_case` | Start one test case; carries the load profile for Performance cases, and where to run for Web and Mobile. Refuses those until the user has chosen |
+| `get_mobile_apps` | Uploaded apps to choose from for a Mobile run |
+| `get_run_locations` | Where a Web or Mobile case can run, this computer first. The endpoint also returns device cloud credentials; the tool must never pass them on |
 | `wait_for_test_execution_completion` | Wait up to ~3.5 min per call; `In Progress` means call it again. Completion comes from the test case's own status, the verdict from its result rows |
 | `get_environments_assigned_to_user` | List a user's environments — the source for any environment prompt |
 | `schedule_test_run` | Set an existing test run to execute later; `environment` is a **name**, not a UUID |

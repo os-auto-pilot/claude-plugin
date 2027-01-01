@@ -1,6 +1,6 @@
 ---
 name: run-tests
-description: Run a single test case by its name or unique key, wait for completion, and present a structured pass/fail report. Handles Web, API, Mobile and Performance test cases — Mobile runs also need the app and the device — Performance runs additionally collect a load profile (virtual users, ramp pattern, duration, capped at 3 minutes). Use when the user asks to run, execute, load-test or test a specific test case. Only one test case can run at a time — the backend enforces this.
+description: Run a single test case by its name or unique key, wait for completion, and present a structured pass/fail report. Handles Web, API, Mobile and Performance test cases — Web and Mobile runs ask where to run (this computer is recommended), and Mobile also needs the app — Performance runs additionally collect a load profile (virtual users, ramp pattern, duration, capped at 3 minutes). Use when the user asks to run, execute, load-test or test a specific test case. Only one test case can run at a time — the backend enforces this.
 ---
 
 # Run Test Case
@@ -41,10 +41,10 @@ You need:
 | `envId` | Call `get_environments_assigned_to_user`. List all returned environments by name and ask the user to choose one — always ask, even if only one exists. |
 | `browserType` | Default `Chrome`. Ask only if the user has specified a different browser. |
 | `userId` | Read `userId` from `config.json` in the project folder. If it is missing, ask the user. |
-| `platform` | Default `server,server` (runs on cloud). Ask only if the user requests local execution. For `Mobile`, see Step 2b. |
+| `platform` | `Web` and `Mobile`: the user chooses, see Step 2b. `API` and `Performance`: leave it out; they run on the Oniesoft server. |
 
-**If `testMode` is `Performance`, also do Step 2a. If it is `Mobile`, also do Step 2b.** For
-`Web` and `API`, skip straight to Step 3. Load-profile fields are only for `Performance`; `apkId` is only for `Mobile`.
+**If `testMode` is `Performance`, also do Step 2a. If it is `Web` or `Mobile`, also do
+Step 2b.** For `API`, skip straight to Step 3. Load-profile fields are only for `Performance`; `apkId` is only for `Mobile`.
 
 ---
 
@@ -99,41 +99,47 @@ catching it here means the user gets a clear answer instead of a tool error.
 
 ---
 
-## Step 2b — App and device (Mobile test cases only)
+## Step 2b — Where to run (Web and Mobile)
 
-Call both lookups together, then ask for the app, device and environment in **one** question:
+**Always ask where to run**, unless the user already said so. Call `get_run_locations` with the
+test case's `testMode` (and `get_mobile_apps` for Mobile), then ask for everything that is
+missing in **one** question: where to run, the environment and, for Mobile, the app.
 
-1. **App:** `get_mobile_apps` → its `id` is `apkId`.
-2. **Device:** `get_mobile_devices_assigned_to_user` → its `platform` value, unchanged, is
-   `platform`. Never use `server,server` for a mobile test.
+Show the places in the order returned, this computer first and marked as recommended:
 
-- One app or device → suggest it and ask for a quick OK. Several → the user chooses; don't guess.
-- The app and device must match: an Android app needs an Android device, an iOS app an iPhone
-  or iPad. The device name usually tells you; if not, ask.
-- Say that `sauce-labs` and `browser-stack` devices run on the company's account and may use
-  paid minutes.
+> Where should it run?
+> 1. **This computer (Recommended)** — you can watch it run
+> 2. Oniesoft server — runs in the background *(Web only)*
+> 3. BrowserStack: Chrome latest on Windows 11
+
+- **This computer** → do "Run on this computer" below. Its `platform` comes from there.
+- **Any other place** → pass its `platform` value unchanged to `run_test_case`.
+- `sauce-labs` and `browser-stack` run on the company's account and may use paid minutes. Say so.
+- A BrowserStack browser for Web brings its own browser, so `browserType` doesn't apply.
 - `bookToUse: true` → mention that the platform marks the device "Book to Use", and ask
   whether they have it booked.
-- **No apps** → the user must upload one in the Oniesoft web app. Stop.
-- **The user wants a phone, emulator or simulator on this computer, or no device is listed** →
-  do "Run on this computer" below. The list above shows this computer only once its tunnel
-  client is running.
+- **Mobile app:** the `id` from `get_mobile_apps` is `apkId`. One app → suggest it and ask for a
+  quick OK. Several → the user chooses. None → they must upload one in the Oniesoft web app; stop.
+- **Mobile app and device must match:** Android app on an Android device, iOS app on an iPhone
+  or iPad. The device name usually tells you; if not, ask.
 
 ### Run on this computer
 
-1. Call `check_local_mobile_setup` with the `apkId`. Show the devices for the app's operating
-   system with name, OS version and state, and let the user choose. If there are none, pass on
-   `notes` and stop.
-2. Call `start_local_mobile_setup` with the device's `id` and the `apkId`, and with **no**
-   `confirmedDownloads`.
+1. **Mobile only:** call `check_local_setup` with the `apkId`. Show the devices for the app's
+   operating system with name, OS version and state, and let the user choose. If there are none,
+   pass on `notes` and stop. Web needs no device, so skip this.
+2. Call `start_local_setup` with the `testMode`, and with **no** `confirmedDownloads`. For Web add
+   the `browserType`; for Mobile add the device's `id` and the `apkId`.
    - `needs_confirmation` → list what would be downloaded and ask. Call again with only the
-     items the user agreed to. **Never confirm a download yourself.** If they decline, stop.
+     items the user agreed to. **Never confirm a download yourself.** If they decline, offer
+     another place to run.
    - `starting` → call it again; emulators can take a few minutes.
    - `needs_app` → ask for the app file, then call again with `appPath`.
    - `failed` → pass on `message`. Don't work around it with shell commands.
    - `ready` → pass on any `warnings` and use the returned `platform` in Step 3.
-3. After the results, ask whether to stop the device, Appium and tunnel client. If yes, call
-   `stop_local_mobile_setup`. Leave them running if more tests will follow.
+3. **Web:** tell the user a browser window will open, and not to use or close it during the test.
+4. After the results, ask whether to stop what was started. If yes, call `stop_local_setup`.
+   Leave it running if more tests will follow.
 
 ---
 
@@ -255,11 +261,12 @@ For a real **Frontend / Backend defect**, offer defect creation instead — don'
 |-------|--------|
 | `run_test_case` returns error | Surface verbatim. Do NOT call wait. Stop. |
 | `wait_for_test_execution_completion` returns `In Progress` | Not an error. Call it again (Step 4); don't restart the test. |
+| `Fail` with no trace, and the environment's URL is `localhost` | Likely cause: the Oniesoft agent checks that URL from where **it** runs before it opens a browser, even for a run on this computer, and there `localhost` is not the user's computer. Say so, and suggest an environment whose URL the agent can reach. Don't just ask whether their app is running. |
 | UUID resolution finds no match | Tell the user, list any partial matches, stop. |
 | Multiple test cases match the name | Show the list and ask the user to confirm. |
 | Duration over 3 minutes | Don't run. Point the user to https://www.osautopilot.com (see Step 2a). |
 | Validation error naming the portal | You passed an over-limit duration — Step 2a should have caught it. Relay the limit and the portal link; don't retry with a clamped value unless the user asks. |
 | `virtualUsers` out of range (1–50000) | Report the accepted range and ask for a value within it. |
-| "This is a Mobile test case, so nothing was started" | Do Step 2b for whatever it says is missing, then run again. |
-| Tunnel or Appium server is not running | Only for the `local` device. Do "Run on this computer" in Step 2b, then retry. |
+| "This is a Web/Mobile test case, so nothing was started" | Do Step 2b for whatever it says is missing, then run again. |
+| Tunnel or Appium server is not running | Only for this computer. Do "Run on this computer" in Step 2b, then retry. |
 | Load-profile fields rejected on a non-Performance case | You sent a load profile for a `Web`/`API`/`Mobile` case. Re-run without those fields. |

@@ -10,12 +10,15 @@
   reported as `Aborted`, and data-driven cases wait for every row and fail if any row failed.
 - **Skills and agents only name tools that exist.** `create-tests` and `test-author` now
   author steps themselves.
-- **Mobile test cases can be run.** `get_mobile_apps` and `get_mobile_devices_assigned_to_user`
-  list the choices, and `run_test_case` takes `apkId`. Works with a phone or emulator connected
-  to this computer, Sauce Labs and BrowserStack. Device cloud credentials are never returned.
-- **Local mobile setup.** `check_local_mobile_setup`, `start_local_mobile_setup` and
-  `stop_local_mobile_setup` find local Android and iOS devices and start the device, Appium and
-  the tunnel client. Missing parts are downloaded only after the user agrees.
+- **Web and Mobile runs ask where to run.** `get_run_locations` offers this computer first, as
+  recommended, then the Oniesoft server (Web only) and the user's BrowserStack or Sauce Labs
+  devices. `run_test_case` refuses a Web or Mobile case until the user has chosen; **Web no
+  longer defaults to the server.** Device cloud credentials are never returned.
+- **Mobile test cases can be run.** `get_mobile_apps` lists the apps, and `run_test_case` takes
+  `apkId`.
+- **Local setup for Web and Mobile.** `check_local_setup`, `start_local_setup` and
+  `stop_local_setup` start Appium and the tunnel client, and for Mobile also find and start the
+  Android or iOS device. Missing parts are downloaded only after the user agrees.
 - **Rules now reach users.** They were only in `CLAUDE.md`, which Claude Code doesn't load
   for plugin users; they are now sent as MCP server instructions.
 - **More careful mobile failure advice.** Android can close an app mid-test, so Claude offers a

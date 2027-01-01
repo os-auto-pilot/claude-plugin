@@ -1,8 +1,10 @@
-"""Get this computer ready to run Mobile test cases on a local device.
+"""Get this computer ready to run Web and Mobile test cases.
 
 A local mobile run needs four things here: a running device, the app installed on it,
-Appium, and the Oniesoft tunnel client. ``check`` only looks. ``start`` fills the gaps and
-can be repeated safely. ``stop`` ends only what ``start`` began.
+Appium, and the Oniesoft tunnel client. A local web run needs the tunnel client, a Playwright
+browser for it to open, and Appium: the execution agent refuses any local run without it.
+``check`` and ``check_web`` only look. ``start`` and ``start_web`` fill the gaps and can be
+repeated safely. ``stop`` ends only what they began.
 
 Nothing is downloaded unless the caller lists it in ``confirmed``. Everything blocks, so
 the MCP tools call this module from a worker thread.
@@ -35,9 +37,13 @@ DOWNLOAD_TIMEOUT = 300
 
 DOWNLOADS = {
     "tunnel-client": "the Oniesoft tunnel client (from Bitbucket) and its npm packages",
-    "appium": "Appium, the mobile automation server (from npm)",
+    "appium": "Appium, which every local run needs (from npm)",
     "appium-driver": "Appium's driver for this type of device (from npm)",
+    "browser": "the browser the tunnel client opens (from Playwright, a few hundred MB)",
 }
+
+# Edge uses the installed Microsoft Edge; the tunnel client falls back to Chromium.
+PLAYWRIGHT_BROWSERS = {"Chrome": "chromium", "Edge": "chromium", "Firefox": "firefox", "Safari": "webkit"}
 
 
 class SetupError(Exception):
@@ -437,7 +443,21 @@ def _npm(args: list[str], what: str, cwd: str | None = None) -> None:
         raise SetupError(f"Installing {what} failed: {_tail(out)}")
 
 
-def needed_downloads(device_os: str, tunnel_path: str | None = None) -> list[str]:
+def _has_browser(folder: Path | None, browser: str) -> bool:
+    """Whether the Playwright version in this tunnel client has its browser."""
+    if folder is None or not (folder / "node_modules" / "playwright").is_dir():
+        return False
+    script = (
+        f"const p = require('playwright').{PLAYWRIGHT_BROWSERS[browser]}.executablePath();"
+        "process.exit(require('fs').existsSync(p) ? 0 : 1)"
+    )
+    return run([find("node") or "node", "-e", script], cwd=str(folder))[0] == 0
+
+
+def needed_downloads(
+    device_os: str | None, tunnel_path: str | None = None, browser: str = "Chrome"
+) -> list[str]:
+    """What a run still needs. ``device_os`` None means a web run in ``browser``."""
     needed = []
     if client_agent() is None:
         folder = tunnel_client_dir(tunnel_path)
@@ -446,9 +466,14 @@ def needed_downloads(device_os: str, tunnel_path: str | None = None) -> list[str
     if not appium_cmd():
         # An Appium started some other way can still be running; its drivers can't be read.
         if not appium_running():
-            needed += ["appium", "appium-driver"]
-    elif DRIVERS[device_os] not in appium_drivers():
+            needed += ["appium", "appium-driver"] if device_os else ["appium"]
+    elif device_os and DRIVERS[device_os] not in appium_drivers():
         needed.append("appium-driver")
+    if device_os is None:
+        folder = tunnel_client_dir(tunnel_path)
+        # A client running from a folder we can't find has to be trusted.
+        if (folder or "tunnel-client" in needed) and not _has_browser(folder, browser):
+            needed.append("browser")
     return needed
 
 
@@ -509,9 +534,12 @@ def _boot(device: dict[str, Any]) -> dict[str, Any] | None:
         time.sleep(2)
 
 
-def _start_appium(device: dict[str, Any]) -> str:
+def _start_appium(device: dict[str, Any] | None) -> str:
+    """Start Appium for this device, or for a web run, which only needs it to answer."""
     entry = _state().get("appium")
     if appium_running():
+        if device is None:
+            return "Appium is running."
         if not _is_ours(entry):
             return (
                 "Appium was already running and is used as it is. If it was started before its "
@@ -523,12 +551,12 @@ def _start_appium(device: dict[str, Any]) -> str:
     # The execution agent doesn't name an Android device, so Appium would use any connected
     # one. Its default capabilities pin the chosen one.
     server: dict[str, Any] = {"address": "127.0.0.1", "port": 4723}
-    if device["os"] == "Android":
+    if device and device["os"] == "Android":
         server["default-capabilities"] = {"appium:udid": device["id"]}
     config = _data_dir() / "appium.config.json"
     config.write_text(json.dumps({"server": server}), encoding="utf-8")
     proc = _spawn("appium", [appium_cmd() or "appium", "server", "--config", str(config)],
-                  marker=config.name, env=_env(), udid=device["id"])
+                  marker=config.name, env=_env(), udid=device["id"] if device else None)
     for _ in range(60):
         if appium_running():
             return "Appium was started."
@@ -572,29 +600,106 @@ def _start_tunnel(folder: Path | None) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------- public api ----
+def _tool_status() -> dict[str, Any]:
+    agent, folder = client_agent(), tunnel_client_dir()
+    return {
+        "computer": {"Darwin": "macOS"}.get(_os_name(), _os_name()),
+        "appium": {"installed": bool(appium_cmd()), "running": appium_running()},
+        "tunnelClient": {
+            "folder": str(folder) if folder else None,
+            "running": agent is not None,
+            "connected": bool(agent) and agent.get("tunnelConnected") is not False,
+        },
+    }
+
+
+def _describe(names: list[str]) -> list[dict[str, str]]:
+    return [{"name": n, "what": DOWNLOADS[n]} for n in names]
+
+
+def _needs_confirmation(names: list[str]) -> dict[str, Any]:
+    """Ask about every download before anything is changed."""
+    return {
+        "status": "needs_confirmation",
+        "message": (
+            "Nothing was downloaded or started. Ask the user whether these may be "
+            "downloaded, then call this again with the ones they accept in `confirmedDownloads`."
+        ),
+        "done": [],
+        "downloads": _describe(names),
+    }
+
+
+def _download_common(needed: list[str], tunnel_path: str | None, done: list[str]) -> Path | None:
+    """Get the tunnel client and Appium if needed. Returns the tunnel client's folder."""
+    folder = tunnel_client_dir(tunnel_path)
+    if "tunnel-client" in needed:
+        if folder is None:
+            folder = _clone_tunnel_client()
+            done.append(f"Downloaded the tunnel client to {folder}.")
+        _npm(["ci", "--no-audit", "--no-fund"], "the tunnel client's packages", cwd=str(folder))
+        done.append("Installed the tunnel client's packages.")
+    if tunnel_path and folder:
+        _remember("tunnel_dir", str(folder))
+    if "appium" in needed:
+        _npm(["install", "--prefix", str(_data_dir() / "appium"), "--no-audit", "--no-fund", "appium"],
+             "Appium")
+        done.append("Installed Appium for this plugin only.")
+    return folder
+
+
+def check_web(browser: str = "Chrome") -> dict[str, Any]:
+    return {
+        **_tool_status(),
+        "notes": list(filter(None, [_node_problem()])),
+        "downloadsNeeded": _describe(needed_downloads(None, browser=browser)),
+    }
+
+
+def start_web(
+    browser: str = "Chrome", tunnel_path: str | None = None, confirmed: list[str] | None = None
+) -> dict[str, Any]:
+    done: list[str] = []
+    try:
+        if problem := _node_problem():
+            raise SetupError(problem)
+        needed = needed_downloads(None, tunnel_path, browser)
+        unconfirmed = [n for n in needed if n not in (confirmed or [])]
+        if unconfirmed:
+            return _needs_confirmation(unconfirmed)
+        folder = _download_common(needed, tunnel_path, done)
+        # Checked again: it may only have looked missing because the packages were.
+        if "browser" in needed and not _has_browser(folder, browser):
+            name = PLAYWRIGHT_BROWSERS[browser]
+            cli = str(Path("node_modules") / "playwright" / "cli.js")
+            rc, out = run([find("node") or "node", cli, "install", name],
+                          timeout=DOWNLOAD_TIMEOUT, cwd=str(folder))
+            if rc != 0:
+                raise SetupError(f"Installing the browser failed: {_tail(out)}")
+            done.append(f"Installed Playwright's {name} browser.")
+        done.append(_start_appium(None))
+        agent = _start_tunnel(folder)
+        done.append("The tunnel client is connected.")
+        return {"status": "ready", "message": "Ready for a local web run.", "done": done,
+                "platform": f"local,{agent['id']}"}
+    except SetupError as e:
+        return {"status": "failed", "message": str(e), "done": done}
+
+
 def check(app: dict[str, Any] | None = None) -> dict[str, Any]:
     devices, notes = list_devices()
     if app:
         for d in devices:
             if d["state"] == "running" and d["os"] == app["os"]:
                 d["appInstalled"] = app_installed(d, app)
-    agent, folder = client_agent(), tunnel_client_dir()
+    status = _tool_status()
+    status["appium"]["drivers"] = sorted(appium_drivers())
     return {
-        "computer": {"Darwin": "macOS"}.get(_os_name(), _os_name()),
+        **status,
         "devices": devices,
         "notes": [*notes, *filter(None, [_node_problem()])],
-        "appium": {
-            "installed": bool(appium_cmd()),
-            "running": appium_running(),
-            "drivers": sorted(appium_drivers()),
-        },
-        "tunnelClient": {
-            "folder": str(folder) if folder else None,
-            "running": agent is not None,
-            "connected": bool(agent) and agent.get("tunnelConnected") is not False,
-        },
         "downloadsNeeded": {
-            name: [{"name": n, "what": DOWNLOADS[n]} for n in needed_downloads(name)]
+            name: _describe(needed_downloads(name))
             for name in sorted({d["os"] for d in devices})
         },
     }
@@ -627,29 +732,11 @@ def start(
         if device["os"] == "Android" and not _java_home():
             raise SetupError("A Java JDK is needed for Android. Install one, or Android Studio.")
 
-        # Ask about every download before anything is changed.
         needed = needed_downloads(device["os"], tunnel_path)
         unconfirmed = [n for n in needed if n not in (confirmed or [])]
         if unconfirmed:
-            return result(
-                "needs_confirmation",
-                "Nothing was downloaded or started. Ask the user whether these may be "
-                "downloaded, then call this again with the ones they accept in `confirmedDownloads`.",
-                downloads=[{"name": n, "what": DOWNLOADS[n]} for n in unconfirmed],
-            )
-        folder = tunnel_client_dir(tunnel_path)
-        if "tunnel-client" in needed:
-            if folder is None:
-                folder = _clone_tunnel_client()
-                done.append(f"Downloaded the tunnel client to {folder}.")
-            _npm(["ci", "--no-audit", "--no-fund"], "the tunnel client's packages", cwd=str(folder))
-            done.append("Installed the tunnel client's packages.")
-        if tunnel_path and folder:
-            _remember("tunnel_dir", str(folder))
-        if "appium" in needed:
-            _npm(["install", "--prefix", str(_data_dir() / "appium"), "--no-audit", "--no-fund", "appium"],
-                 "Appium")
-            done.append("Installed Appium for this plugin only.")
+            return _needs_confirmation(unconfirmed)
+        folder = _download_common(needed, tunnel_path, done)
         if "appium-driver" in needed and DRIVERS[device["os"]] not in appium_drivers():
             rc, out = run([appium_cmd() or "appium", "driver", "install", DRIVERS[device["os"]]],
                           timeout=DOWNLOAD_TIMEOUT)

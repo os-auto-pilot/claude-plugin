@@ -68,11 +68,11 @@ means it lacks the scope for that action.
 
 **Test Execution**
 `run_test_case`, `wait_for_test_execution_completion`, `get_mobile_apps`,
-`get_mobile_devices_assigned_to_user`
+`get_run_locations`. Web and Mobile runs always ask where to run; this computer is recommended.
 
-**Mobile runs on this computer**
-`check_local_mobile_setup`, `start_local_mobile_setup`, `stop_local_mobile_setup`. They need
-Android Studio (Android) or Xcode on a Mac (iOS), and Node.js 20.12+. Downloads always need the
+**Runs on this computer**
+`check_local_setup`, `start_local_setup`, `stop_local_setup`. Web and Mobile need Node.js 20.12+;
+Mobile also needs Android Studio (Android) or Xcode on a Mac (iOS). Downloads always need the
 user's OK. Set `TUNNEL_SERVER_URL` in `.env` to use another tunnel server.
 
 **Test Run Management**

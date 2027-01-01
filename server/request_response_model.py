@@ -886,11 +886,11 @@ class RunTestCaseInput(BaseModel):
         ..., description="ID of the environment in which to execute the test case"
     )
     platform: Optional[str] = Field(
-        "server,server",
+        default=None,
         description=(
-            "Where to run. Web and API: 'server,server' (default) or 'local,<machineId>'. "
-            "Mobile: required, the `platform` value of the device chosen from "
-            "get_mobile_devices_assigned_to_user; the server default doesn't work."
+            "Where to run. Required for Web and Mobile: the `platform` of the place the user "
+            "chose, from get_run_locations or start_local_setup. Leave out for other test "
+            "modes; they run on the Oniesoft server."
         ),
     )
     apkId: Optional[uuid.UUID] = Field(
@@ -1008,64 +1008,88 @@ class MobileAppOutput(BaseModel):
     createdAt: Optional[str] = None
 
 
-class GetMobileDevicesInput(BaseModel):
-    """Input for listing the devices a user can run mobile tests on"""
+class GetRunLocationsInput(BaseModel):
+    """Input for listing where a user can run a Web or Mobile test case"""
 
+    testMode: Literal["Web", "Mobile"] = Field(..., description="Test mode of the test case")
     userID: uuid.UUID = Field(..., description="ID of the user running the test")
     projectId: Optional[uuid.UUID] = Field(
-        None, description="ID of the project the devices are assigned in"
+        default=None, description="ID of the project the test case belongs to"
     )
 
 
-class MobileDeviceOutput(BaseModel):
-    """A device for mobile runs. Never add the integration's username, accessKey or url
-    here: they are the customer's Sauce Labs / BrowserStack credentials."""
+class RunLocationOutput(BaseModel):
+    """A place to run. Never add the integration's username, accessKey or url here: they
+    are the customer's Sauce Labs / BrowserStack credentials."""
 
-    platform: str = Field(..., description="Pass unchanged as `platform` to run_test_case")
-    type: str = Field(..., description="'local', 'sauce-labs' or 'browser-stack'")
-    deviceName: str
-    platformVersion: Optional[str] = Field(default=None, description="OS version of the device")
+    type: str = Field(..., description="'local', 'server', 'sauce-labs' or 'browser-stack'")
+    name: str
+    platform: Optional[str] = Field(
+        default=None,
+        description=(
+            "Pass unchanged as `platform` to run_test_case. Empty for 'local': "
+            "start_local_setup returns it once this computer is ready."
+        ),
+    )
+    recommended: bool = False
     bookToUse: bool = Field(
         default=False, description="True if the platform marks this device as 'Book to Use'"
     )
 
 
-class CheckLocalMobileSetupInput(BaseModel):
-    """Input for checking this computer's setup for local mobile runs"""
+BROWSERS = Literal["Chrome", "Firefox", "Edge", "Safari"]
 
+
+class CheckLocalSetupInput(BaseModel):
+    """Input for checking whether this computer can run tests"""
+
+    testMode: Literal["Web", "Mobile"] = Field(..., description="Test mode of the test case")
+    browserType: BROWSERS = Field(default="Chrome", description="Web only: browser to run in")
     apkId: Optional[uuid.UUID] = Field(
-        None,
+        default=None,
         description=(
-            "App under test, from get_mobile_apps. When given, running devices also report "
-            "whether it is installed."
+            "Mobile only: app under test, from get_mobile_apps. When given, running devices "
+            "also report whether it is installed."
         ),
     )
 
 
-class StartLocalMobileSetupInput(BaseModel):
-    """Input for getting this computer ready for a local mobile run"""
+class StartLocalSetupInput(BaseModel):
+    """Input for getting this computer ready to run a test"""
 
-    deviceId: str = Field(
-        ..., description="`id` of the device the user chose from check_local_mobile_setup"
+    testMode: Literal["Web", "Mobile"] = Field(..., description="Test mode of the test case")
+    browserType: BROWSERS = Field(default="Chrome", description="Web only: browser to run in")
+    deviceId: Optional[str] = Field(
+        default=None,
+        description="Mobile only, required: `id` of the device chosen from check_local_setup",
     )
-    apkId: uuid.UUID = Field(..., description="App under test, from get_mobile_apps")
+    apkId: Optional[uuid.UUID] = Field(
+        default=None, description="Mobile only, required: app under test, from get_mobile_apps"
+    )
     appPath: Optional[str] = Field(
-        None,
+        default=None,
         description=(
-            "App file on this computer to install on the device first: .apk for Android, "
-            ".app for an iOS simulator. Only a path the user gave."
+            "Mobile only: app file on this computer to install on the device first: .apk for "
+            "Android, .app for an iOS simulator. Only a path the user gave."
         ),
     )
     tunnelClientPath: Optional[str] = Field(
-        None, description="Folder of a tunnel client the user already has, if it wasn't found"
+        default=None,
+        description="Folder of a tunnel client the user already has, if it wasn't found",
     )
-    confirmedDownloads: list[Literal["tunnel-client", "appium", "appium-driver"]] = Field(
+    confirmedDownloads: list[Literal["tunnel-client", "appium", "appium-driver", "browser"]] = Field(
         default_factory=list,
         description=(
             "Downloads the user has agreed to in this conversation. Never fill this in "
             "without asking them; leave it empty on the first call."
         ),
     )
+
+    @model_validator(mode="after")
+    def _mobile_needs_device_and_app(self) -> "StartLocalSetupInput":
+        if self.testMode == "Mobile" and not (self.deviceId and self.apkId):
+            raise ValueError("A Mobile setup needs `deviceId` and `apkId`; let the user choose them.")
+        return self
 
 
 class ScheduleTestRunInput(BaseModel):

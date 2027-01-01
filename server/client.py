@@ -150,20 +150,6 @@ async def get_backend(path: str, params: dict[str, Any] | None = None) -> dict[s
     resp = await get_client().get(f"{BACKEND_URL}{path}", params=params)
     return _result(resp)
 
-async def get_local_agent() -> dict[str, Any] | None:
-    """Identity of the tunnel client running on this computer, or None if there is none.
-
-    Deliberately not the shared client: that one adds the API key to every request.
-    """
-    try:
-        async with httpx.AsyncClient(timeout=2.0, trust_env=False) as local:
-            resp = await local.get(LOCAL_AGENT_URL)
-        data = resp.json() if resp.is_success else None
-    except (httpx.HTTPError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
 async def patch_backend(path: str, payload: dict[str, Any]) -> dict[str, Any]:
     resp = await get_client().patch(f"{BACKEND_URL}{path}", json=payload)
     return _result(resp)
